@@ -151,7 +151,7 @@ export function NotificationsTab({
 
   const onTabKey = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const delta = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
-    let next = index;
+    let next: number;
     if (delta) next = (index + delta + tabs.length) % tabs.length;
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = tabs.length - 1;
