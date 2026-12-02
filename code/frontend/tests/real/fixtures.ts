@@ -358,6 +358,6 @@ export async function assertSonarrWorkloadsHealthy(page: Page): Promise<void> {
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'Unknown readiness polling failure';
-    throw new Error(`${reason}\nFinal sanitized Sonarr readiness summary: ${JSON.stringify(finalSummary ?? null)}`);
+    throw new Error(`${reason}\nFinal sanitized Sonarr readiness summary: ${JSON.stringify(finalSummary ?? null)}`, { cause: error });
   }
 }
