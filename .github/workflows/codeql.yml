@@ -30,6 +30,7 @@ jobs:
         with:
           languages: rust
           queries: security-and-quality
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Build
         run: cargo build
