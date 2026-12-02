@@ -78,7 +78,7 @@ impl Tz {
     fn local_slot(&self, t: DateTime<Utc>) -> Option<(usize, usize, i64)> {
         let z = jiff::Timestamp::new(t.timestamp(), 0)
             .ok()?
-            .to_zoned(self.0.clone());
+            .to_zoned_datetime(self.0.clone());
         let day = usize::try_from(z.weekday().to_monday_zero_offset()).ok()?;
         let hour = usize::try_from(z.hour()).ok()?;
         let into = i64::from(z.minute()) * 60 + i64::from(z.second());

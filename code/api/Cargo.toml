@@ -42,10 +42,10 @@ sea-orm-migration = { version = "2.0", features = [
 # Kubernetes
 kube = { version = "4.2", features = ["runtime", "client", "derive"] }
 k8s-openapi = { version = "0.28", features = ["v1_32"] }
-jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
+jiff = { version = "1.0", features = ["tzdb-bundle-always"] }
 
 # Authentication & Security
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 bcrypt = "0.19"
 rsa = { version = "0.9", features = ["sha2"] }
 rand = "0.10"
@@ -61,7 +61,7 @@ regex = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 
 # OpenAPI / Swagger
-utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa = { version = "6", features = ["axum_extras", "chrono"] }
 
 # HTTP client (for Prometheus/VictoriaLogs and notification APIs)
 reqwest = { version = "0.13", default-features = false, features = [
