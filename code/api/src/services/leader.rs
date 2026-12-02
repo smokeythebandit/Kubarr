@@ -137,7 +137,7 @@ async fn renew_until_lost<F, Fut>(
 }
 
 fn micro_now() -> MicroTime {
-    MicroTime(jiff::Timestamp::now())
+    MicroTime(k8s_openapi::jiff::Timestamp::now())
 }
 
 #[derive(Clone)]
@@ -320,7 +320,7 @@ mod tests {
         LeaseSpec {
             holder_identity: holder.map(str::to_string),
             lease_duration_seconds: Some(15),
-            renew_time: Some(MicroTime(jiff::Timestamp::now())),
+            renew_time: Some(MicroTime(k8s_openapi::jiff::Timestamp::now())),
             ..Default::default()
         }
     }

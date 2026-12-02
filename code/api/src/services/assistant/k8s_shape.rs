@@ -1788,7 +1788,9 @@ mod tests {
             reason: Some("BackOff".into()),
             message: Some(format!("restarting; token={SECRET}")),
             count: Some(3),
-            last_timestamp: Some(Time(jiff::Timestamp::from_second(1_700_000_000).unwrap())),
+            last_timestamp: Some(Time(
+                k8s_openapi::jiff::Timestamp::from_second(1_700_000_000).unwrap(),
+            )),
             ..Default::default()
         };
         let line = event_line(&event);
