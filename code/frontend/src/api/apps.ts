@@ -1,6 +1,6 @@
 import apiClient from './client';
 import type { AppConfig, AppOperation, AppState, DeploymentRequest, GpuSelection } from '../types';
-import type { InstallOptions } from '../types/app';
+import type { InstallOptions, UpdateAllResult } from '../types/app';
 
 // Export type for convenience
 export type App = AppConfig;
@@ -57,6 +57,12 @@ export const appsApi = {
   // Turn automatic updates on or off for one app
   setAutoUpdate: async (appName: string, enabled: boolean): Promise<AppState> => {
     const response = await apiClient.put<AppState>(`/apps/${encodeURIComponent(appName)}/auto-update`, { enabled });
+    return response.data;
+  },
+
+  // Queue an update for every installed app that has one
+  updateAll: async (): Promise<UpdateAllResult> => {
+    const response = await apiClient.post<UpdateAllResult>('/apps/update-all');
     return response.data;
   },
 
