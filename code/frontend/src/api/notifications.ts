@@ -22,6 +22,16 @@ export interface InboxResponse {
 
 export interface UnreadCountResponse {
   count: number;
+  /** Unread notifications with severity `critical`. Older servers omit it. */
+  critical?: number;
+  /** Unread warnings + criticals ("needs you"). Older servers omit it. */
+  attention?: number;
+}
+
+export interface UnreadCounts {
+  count: number;
+  critical: number;
+  attention: number;
 }
 
 export interface NotificationChannel {
@@ -38,11 +48,45 @@ export interface NotificationEvent {
   severity: string;
 }
 
+/** External channels an event can be routed to. The bell is not routed. */
+export type RouteChannel = 'telegram' | 'email' | 'messagebird';
+
+export const ROUTE_CHANNELS: RouteChannel[] = ['telegram', 'email', 'messagebird'];
+
+/** The signed-in user's quiet hours. Minutes are after local midnight. */
+export interface QuietHours {
+  enabled: boolean;
+  from_minute: number;
+  to_minute: number;
+  /** IANA time zone, e.g. Europe/Amsterdam. */
+  timezone: string;
+  /** Critical notifications are sent straight away during quiet hours. */
+  critical_bypass: boolean;
+  /** False until the user saves; the values are then server defaults. */
+  configured: boolean;
+}
+
+/** Which external channels an event is delivered to. */
+export interface NotificationRoute {
+  event_type: string;
+  channels: Record<RouteChannel, boolean>;
+}
+
 export interface UserNotificationPref {
   channel_type: string;
   enabled: boolean;
   destination: string | null;
   verified: boolean;
+  /** A verification code was sent and can still be confirmed. Older servers omit it. */
+  verification_pending?: boolean;
+}
+
+export interface VerifyStartResponse {
+  /** Masked destination the code was sent to. */
+  destination: string;
+  expires_in_seconds: number;
+  /** Seconds before another code may be requested. */
+  resend_after_seconds: number;
 }
 
 export interface NotificationLog {
@@ -81,6 +125,16 @@ export const notificationsApi = {
   getUnreadCount: async (): Promise<number> => {
     const response = await apiClient.get('/notifications/inbox/count');
     return response.data.count;
+  },
+
+  // Unread count plus how many of those are critical (drives the red badge)
+  getUnreadCounts: async (): Promise<UnreadCounts> => {
+    const response = await apiClient.get<UnreadCountResponse>('/notifications/inbox/count');
+    return {
+      count: response.data.count ?? 0,
+      critical: response.data.critical ?? 0,
+      attention: response.data.attention ?? 0,
+    };
   },
 
   // Mark a notification as read
@@ -151,6 +205,25 @@ export const notificationsApi = {
   },
 
   // ============================================================================
+  // Admin: Routing (which channels each event goes to)
+  // ============================================================================
+
+  // Get every event's external channel routes (admin)
+  getRoutes: async (): Promise<NotificationRoute[]> => {
+    const response = await apiClient.get('/notifications/routes');
+    return response.data;
+  },
+
+  // Change some of an event's routes; channels left out keep their route (admin)
+  updateRoute: async (
+    eventType: string,
+    channels: Partial<Record<RouteChannel, boolean>>
+  ): Promise<NotificationRoute> => {
+    const response = await apiClient.put(`/notifications/routes/${eventType}`, { channels });
+    return response.data;
+  },
+
+  // ============================================================================
   // User Preferences
   // ============================================================================
 
@@ -166,6 +239,34 @@ export const notificationsApi = {
     data: { enabled?: boolean; destination?: string }
   ): Promise<UserNotificationPref> => {
     const response = await apiClient.put(`/notifications/preferences/${channelType}`, data);
+    return response.data;
+  },
+
+  // Send a 6-digit code to the user's destination for a channel.
+  // Rejects with 429 (Retry-After header) when rate limited.
+  startVerification: async (channelType: string): Promise<VerifyStartResponse> => {
+    const response = await apiClient.post(`/notifications/preferences/${channelType}/verify/start`);
+    return response.data;
+  },
+
+  // Confirm the code; resolves with the now-verified preference, 400 otherwise.
+  confirmVerification: async (channelType: string, code: string): Promise<UserNotificationPref> => {
+    const response = await apiClient.post(`/notifications/preferences/${channelType}/verify/confirm`, { code });
+    return response.data;
+  },
+
+  // ============================================================================
+  // Quiet hours (own user)
+  // ============================================================================
+
+  getQuietHours: async (): Promise<QuietHours> => {
+    const response = await apiClient.get('/notifications/quiet-hours');
+    return response.data;
+  },
+
+  // Rejects with 400 for equal start/end times or an unknown time zone.
+  updateQuietHours: async (data: Omit<QuietHours, 'configured'>): Promise<QuietHours> => {
+    const response = await apiClient.put('/notifications/quiet-hours', data);
     return response.data;
   },
 

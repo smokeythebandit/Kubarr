@@ -213,7 +213,14 @@ fn allowed_label(key: &str, value: &str) -> bool {
         ),
         "method" => matches!(value, "totp" | "recovery_code" | "password"),
         "changed" => matches!(value, "apps" | "permissions"),
-        "operation_id" => uuid::Uuid::parse_str(value).is_ok(),
+        "operation_id" | "conversation_id" | "action_id" => uuid::Uuid::parse_str(value).is_ok(),
+        // Assistant tool names and action kinds: fixed vocabularies of identifiers.
+        "tool" | "kind" => {
+            !value.is_empty()
+                && value.len() <= 32
+                && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        }
+        "target" => app_slug(value),
         _ => false,
     }
 }
@@ -228,6 +235,11 @@ fn allowed_detail_key(key: &str) -> bool {
             | "method"
             | "changed"
             | "operation_id"
+            | "conversation_id"
+            | "action_id"
+            | "kind"
+            | "tool"
+            | "target"
             | "days"
             | "deleted"
             | "attempts"
@@ -312,7 +324,12 @@ fn safe_resource_id(action: &AuditAction, resource_type: &ResourceType, id: Stri
         ResourceType::Vpn if vpn_app_action(action, resource_type) => app_slug(&id),
         ResourceType::System => matches!(
             id.as_str(),
-            "registration_enabled" | "registration_require_approval"
+            "registration_enabled"
+                | "registration_require_approval"
+                | "auto_update"
+                | "assistant"
+                | "assistant.api_key"
+                | "notification_routes"
         ),
         _ => id.parse::<i64>().is_ok() && id.len() <= 20,
     };

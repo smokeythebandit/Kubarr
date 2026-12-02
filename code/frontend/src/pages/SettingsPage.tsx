@@ -28,9 +28,10 @@ import {
 } from '../api/roles';
 import { getCatalog, App } from '../api/apps';
 import { getSettings, updateSetting, Setting } from '../api/settings';
-import { Users, Link, UserPlus, Settings, Sliders, Lock, Menu, X, FileText, CheckCircle, XCircle, LayoutDashboard, Shield, Bell, Mail, Send, MessageSquare, Globe, Network } from 'lucide-react';
+import { Users, Link, UserPlus, Settings, Sliders, Lock, Menu, X, FileText, CheckCircle, XCircle, LayoutDashboard, Shield, Bell, Mail, Send, MessageSquare, Globe, Network, RefreshCw, Bot } from 'lucide-react';
 import { auditApi, AuditLog, AuditStats, AuditLogQuery } from '../api/audit';
 import { notificationsApi, NotificationChannel, NotificationEvent, NotificationLog } from '../api/notifications';
+import { useNotificationRoutes } from '../hooks/useNotificationRoutes';
 import { oauthApi, OAuthProvider } from '../api/oauth';
 import { VpnTab } from '../components/vpn';
 import { AuditTab } from '../components/settings/tabs/AuditTab';
@@ -42,13 +43,16 @@ import type { SettingsStatus } from '../components/settings/tabs/GeneralTab';
 import { InvitesTab } from '../components/settings/tabs/InvitesTab';
 import { LetsEncryptTab } from '../components/settings/tabs/LetsEncryptTab';
 import { NotificationsTab } from '../components/settings/tabs/NotificationsTab';
+import type { ChannelTestResult } from '../components/settings/tabs/notificationChannelStatus';
 import { PendingUsersTab } from '../components/settings/tabs/PendingUsersTab';
 import { PermissionsTab } from '../components/settings/tabs/PermissionsTab';
+import { UpdatesTab } from '../components/settings/tabs/UpdatesTab';
+import { AssistantTab } from '../components/settings/tabs/AssistantTab';
 import { UsersTab } from '../components/settings/tabs/UsersTab';
 
 type ViewMode = 'list' | 'create' | 'edit';
 type ApiErr = { response?: { data?: { detail?: string; error?: string } } };
-type SettingsSection = 'dashboard' | 'general' | 'users' | 'pending' | 'invites' | 'permissions' | 'audit' | 'notifications' | 'vpn' | 'domains' | 'ddns' | 'letsencrypt';
+type SettingsSection = 'dashboard' | 'general' | 'users' | 'pending' | 'invites' | 'permissions' | 'audit' | 'notifications' | 'vpn' | 'domains' | 'ddns' | 'letsencrypt' | 'updates' | 'assistant';
 
 const SettingsPage: React.FC = () => {
   const { hasPermission } = useAuth();
@@ -69,6 +73,8 @@ const SettingsPage: React.FC = () => {
     domains: canViewSettings,
     ddns: canViewSettings,
     letsencrypt: canViewSettings,
+    updates: canViewSettings,
+    assistant: canViewSettings,
     vpn: canViewVpn,
     general: canViewSettings,
     users: canViewUsers,
@@ -89,11 +95,12 @@ const SettingsPage: React.FC = () => {
   const [loading, setLoading] = useState(canViewUsers);
   const [savingSettings, setSavingSettings] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { routes: notificationRoutes, load: loadNotificationRoutes, toggle: handleToggleRoute } = useNotificationRoutes(setError);
 
   // Get state from URL params. A section the viewer may not open falls back
   // to the first one they can.
   const requestedSection = (searchParams.get('section') as SettingsSection) || 'dashboard';
-  const sectionOrder: SettingsSection[] = ['dashboard', 'notifications', 'audit', 'domains', 'ddns', 'letsencrypt', 'vpn', 'general', 'users', 'pending', 'invites', 'permissions'];
+  const sectionOrder: SettingsSection[] = ['dashboard', 'notifications', 'audit', 'domains', 'ddns', 'letsencrypt', 'updates', 'assistant', 'vpn', 'general', 'users', 'pending', 'invites', 'permissions'];
   const firstAllowedSection = sectionOrder.find(section => sectionAllowed[section]);
   const activeSection = sectionAllowed[requestedSection] ? requestedSection : (firstAllowedSection ?? requestedSection);
   const viewMode = (searchParams.get('view') as ViewMode) || 'list';
@@ -155,6 +162,7 @@ const SettingsPage: React.FC = () => {
   const [notificationLogs, setNotificationLogs] = useState<NotificationLog[]>([]);
   const [notificationLogsTotal, setNotificationLogsTotal] = useState(0);
   const [notificationLoading, setNotificationLoading] = useState(false);
+  const [testResults, setTestResults] = useState<Record<string, ChannelTestResult>>({});
   const [testingChannel, setTestingChannel] = useState<string | null>(null);
   const [testDestination, setTestDestination] = useState<Record<string, string>>({});
   const [editingChannel, setEditingChannel] = useState<string | null>(null);
@@ -195,6 +203,7 @@ const SettingsPage: React.FC = () => {
     if (canViewSettings && activeSection === 'notifications') {
       loadNotificationChannels();
       loadNotificationEvents();
+      loadNotificationRoutes();
       if (canViewAudit) loadNotificationLogs();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -456,6 +465,7 @@ const SettingsPage: React.FC = () => {
     try {
       setTestingChannel(channelType);
       const result = await notificationsApi.testChannel(channelType, destination);
+      setTestResults((prev) => ({ ...prev, [channelType]: { ...result, at: new Date().toISOString() } }));
       if (result.success) {
         alert('Test notification sent successfully!');
       } else {
@@ -466,6 +476,8 @@ const SettingsPage: React.FC = () => {
       setError(error.response?.data?.detail || 'Failed to test channel');
     } finally {
       setTestingChannel(null);
+      // Refresh delivery history so channel status and badges are current.
+      if (canViewAudit) void loadNotificationLogs();
     }
   };
 
@@ -703,6 +715,8 @@ const SettingsPage: React.FC = () => {
   const systemItems = [
     { id: 'dashboard' as SettingsSection, label: 'Dashboard', icon: LayoutDashboard },
     { id: 'notifications' as SettingsSection, label: 'Notifications', icon: Bell },
+    { id: 'updates' as SettingsSection, label: 'Updates', icon: RefreshCw },
+    { id: 'assistant' as SettingsSection, label: 'Assistant', icon: Bot },
     { id: 'audit' as SettingsSection, label: 'Audit Logs', icon: FileText },
   ].filter(item => sectionAllowed[item.id]);
 
@@ -997,12 +1011,16 @@ const SettingsPage: React.FC = () => {
                 onToggleChannel={handleToggleChannel}
                 onToggleEvent={handleToggleEvent}
                 onUpdateEventSeverity={handleUpdateEventSeverity}
+                notificationRoutes={notificationRoutes}
+                onToggleRoute={handleToggleRoute}
                 onTestChannel={handleTestChannel}
                 onSaveChannelConfig={handleSaveChannelConfig}
                 getChannelIcon={getChannelIcon}
                 getChannelConfigFields={getChannelConfigFields}
                 formatAuditAction={formatAuditAction}
                 canManage={canManageSettings}
+                canViewHistory={canViewAudit}
+                testResults={testResults}
               />
             )}
 
@@ -1018,6 +1036,9 @@ const SettingsPage: React.FC = () => {
             {activeSection === 'ddns' && <DdnsTab />}
 
             {activeSection === 'letsencrypt' && <LetsEncryptTab />}
+
+            {activeSection === 'updates' && <UpdatesTab />}
+            {activeSection === 'assistant' && <AssistantTab />}
 
             {/* Create/Edit User Forms */}
             {canManageUsers && activeSection === 'users' && viewMode === 'create' && (
