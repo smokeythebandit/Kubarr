@@ -85,9 +85,10 @@ impl From<VerifyRefusal> for AppError {
             VerifyRefusal::NoAccess => {
                 AppError::Forbidden("No access to app: jellyfin".to_string())
             }
-            VerifyRefusal::Throttled => {
-                AppError::TooManyRequests("Too many failed sign-ins; try again later".to_string())
-            }
+            VerifyRefusal::Throttled => AppError::TooManyRequests {
+                message: "Too many failed sign-ins; try again later".to_string(),
+                retry_after_secs: THROTTLE_WINDOW.as_secs(),
+            },
         }
     }
 }
