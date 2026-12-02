@@ -1,5 +1,6 @@
 mod email;
 mod messagebird;
+pub mod quiet_hours;
 pub mod routing;
 mod telegram;
 pub mod verification;
@@ -439,10 +440,40 @@ impl NotificationService {
                 .filter(user_notification_pref::Column::Verified.eq(true))
                 .all(db)
                 .await?;
+            // Quiet hours hold external messages; the bell was already written.
+            // A failed lookup sends rather than risk losing the message.
+            let now = chrono::Utc::now();
+            let hold_until = match quiet_hours::hold_until(db, uid, severity, now).await {
+                Ok(until) => until,
+                Err(e) => {
+                    tracing::warn!(user_id = uid, "Quiet hours lookup failed: {}", e);
+                    None
+                }
+            };
             for pref in prefs.into_iter().filter(|pref| {
                 ChannelType::parse(&pref.channel_type).is_some_and(|c| routed.contains(&c))
             }) {
                 if let Some(destination) = &pref.destination {
+                    if let Some(deliver_after) = hold_until {
+                        let held = quiet_hours::HeldMessage {
+                            user_id: uid,
+                            channel_type: &pref.channel_type,
+                            event_type,
+                            title,
+                            body,
+                            severity,
+                        };
+                        // A failed hold sends now rather than lose the message.
+                        match quiet_hours::hold(db, &held, now, deliver_after).await {
+                            Ok(()) => continue,
+                            Err(e) => tracing::warn!(
+                                user_id = uid,
+                                channel = %pref.channel_type,
+                                "Holding a notification for quiet hours failed; sending now: {}",
+                                e
+                            ),
+                        }
+                    }
                     let message = NotificationMessage {
                         recipient: destination.clone(),
                         title: title.to_string(),
@@ -465,6 +496,20 @@ impl NotificationService {
         }
 
         Ok(())
+    }
+
+    /// Whether `channel_type` has a provider to send through (configured and
+    /// enabled, or overridden).
+    async fn has_provider(&self, channel_type: &str) -> bool {
+        if self.override_for(channel_type).await.is_some() {
+            return true;
+        }
+        match channel_type {
+            "email" => self.email.read().await.is_some(),
+            "telegram" => self.telegram.read().await.is_some(),
+            "messagebird" => self.messagebird.read().await.is_some(),
+            _ => false,
+        }
     }
 
     /// Send a message to a specific channel
@@ -505,9 +550,9 @@ impl NotificationService {
     }
 
     /// Log a notification delivery attempt
-    async fn log_notification(
+    async fn log_notification<C: sea_orm::ConnectionTrait>(
         &self,
-        db: &DatabaseConnection,
+        db: &C,
         user_id: Option<i64>,
         channel_type: &str,
         event_type: &str,
@@ -755,6 +800,8 @@ fn format_event_title(action: &AuditAction) -> String {
         AuditAction::AppUpdated => "App Updated".to_string(),
         AuditAction::AppUpdateFailed => "App Update Failed".to_string(),
         AuditAction::AppUpdateRollbackFailed => "App Update Rollback Failed".to_string(),
+        AuditAction::AppRolledBack => "App Rolled Back".to_string(),
+        AuditAction::AppRollbackFailed => "App Rollback Failed".to_string(),
         // VPN management
         AuditAction::VpnProviderCreated => "VPN Provider Created".to_string(),
         AuditAction::VpnProviderUpdated => "VPN Provider Updated".to_string(),
@@ -768,6 +815,9 @@ fn format_event_title(action: &AuditAction) -> String {
         AuditAction::InviteDeleted => "Invite Link Deleted".to_string(),
         AuditAction::AssistantBudgetWarning => "Assistant Budget Almost Used".to_string(),
         AuditAction::AssistantToolCall => "Assistant Looked Something Up".to_string(),
+        AuditAction::AssistantActionProposed => "Assistant Proposed an Action".to_string(),
+        AuditAction::AssistantActionConfirmed => "Assistant Action Run".to_string(),
+        AuditAction::AssistantActionCancelled => "Assistant Action Cancelled".to_string(),
         // Notification destinations
         AuditAction::NotificationVerificationSent => "Verification Code Sent".to_string(),
         AuditAction::NotificationDestinationVerified => {
@@ -958,6 +1008,20 @@ fn format_event_body(
                 format!("App update failed and the rollback also failed: {}", detail)
             }
         }
+        AuditAction::AppRolledBack => {
+            if detail.is_empty() {
+                "App rolled back".to_string()
+            } else {
+                format!("App rolled back: {}", detail)
+            }
+        }
+        AuditAction::AppRollbackFailed => {
+            if detail.is_empty() {
+                "App rollback failed".to_string()
+            } else {
+                format!("App rollback failed: {}", detail)
+            }
+        }
         // VPN management: details may contain provider credentials, so never include them.
         AuditAction::VpnProviderCreated => format!("User {} created a VPN provider", user),
         AuditAction::VpnProviderUpdated => format!("User {} changed VPN provider settings", user),
@@ -998,6 +1062,27 @@ fn format_event_body(
                 format!("The AI assistant looked something up for {user}")
             } else {
                 format!("The AI assistant looked something up for {user}: {detail}")
+            }
+        }
+        AuditAction::AssistantActionProposed => {
+            if detail.is_empty() {
+                format!("The AI assistant proposed an action to {user}")
+            } else {
+                format!("The AI assistant proposed an action to {user}: {detail}")
+            }
+        }
+        AuditAction::AssistantActionConfirmed => {
+            if detail.is_empty() {
+                format!("{user} ran an action the AI assistant proposed")
+            } else {
+                format!("{user} ran an action the AI assistant proposed: {detail}")
+            }
+        }
+        AuditAction::AssistantActionCancelled => {
+            if detail.is_empty() {
+                format!("{user} cancelled an action the AI assistant proposed")
+            } else {
+                format!("{user} cancelled an action the AI assistant proposed: {detail}")
             }
         }
         AuditAction::AssistantBudgetWarning => {
