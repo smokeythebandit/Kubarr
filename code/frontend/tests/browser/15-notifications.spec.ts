@@ -89,7 +89,8 @@ test('the notifications page lists the inbox and filters by facet', async ({ pag
   api.get('/api/notifications/inbox/count', { count: 2, critical: 0, attention: 1 });
   api.get('/api/notifications/inbox?limit=50&offset=0', { notifications: [update, notification], total: 2, unread: 2 });
   await page.goto('/settings?section=notifications');
-  await page.getByRole('link', { name: /^Notifications/ }).click();
+  await page.getByRole('button', { name: /^Notifications, \d+ unread/ }).click();
+  await page.getByRole('dialog', { name: 'Notifications' }).getByRole('link', { name: 'Open notifications' }).click();
   await expect(page).toHaveURL(/\/notifications$/);
   await expect(page.getByRole('heading', { name: 'Everything Kubarr told you' })).toBeVisible();
   await expect(page.getByText('Needs you')).toBeVisible();
@@ -228,4 +229,25 @@ test('routes an event to a set-up channel and keeps the others locked', async ({
   await expect(email).toBeChecked();
   await expect.poll(() => updates).toEqual([{ channels: { email: true } }]);
   await expect(page.getByRole('tab', { name: /^What you get\s*1$/ })).toBeVisible();
+});
+
+test('quiet hours default to the browser time zone and save as one PUT', async ({ page, api }) => {
+  const updates: unknown[] = [];
+  api.on('PUT', '/api/notifications/quiet-hours', request => {
+    const update = request.postDataJSON();
+    updates.push(update);
+    return { json: { ...update, configured: true } };
+  });
+  await page.goto('/settings?section=notifications');
+  await page.getByRole('tab', { name: 'Quiet hours' }).click();
+  const panel = page.getByRole('tabpanel');
+  const zone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+  await expect(panel.getByRole('combobox', { name: 'Time zone' })).toHaveValue(zone);
+  await expect(panel.getByTestId('quiet-hours-preview')).toHaveText('Quiet hours are off: email, Telegram and SMS go out straight away.');
+  await panel.getByRole('switch', { name: 'Quiet hours' }).click();
+  await panel.getByLabel('to').fill('07:30');
+  await expect(panel.getByTestId('quiet-hours-preview')).toContainText(`Quiet from 23:00 to 07:30 ${zone}; held messages arrive as one summary at 07:30`);
+  await panel.getByRole('button', { name: 'Save quiet hours' }).click();
+  await expect(panel.getByText('Quiet hours saved')).toBeVisible();
+  expect(updates).toEqual([{ enabled: true, from_minute: 1380, to_minute: 450, timezone: zone, critical_bypass: true }]);
 });
