@@ -614,7 +614,11 @@ pub(crate) fn pod_status_from_pod(pod: Pod, namespace: &str) -> PodStatus {
     let status = pod.status.unwrap_or_default();
     let labels = metadata.labels.unwrap_or_default();
     let age = if let Some(creation) = metadata.creation_timestamp {
-        format_age(jiff::Timestamp::now().duration_since(creation.0).as_secs())
+        format_age(
+            k8s_openapi::jiff::Timestamp::now()
+                .duration_since(creation.0)
+                .as_secs(),
+        )
     } else {
         "unknown".to_string()
     };
