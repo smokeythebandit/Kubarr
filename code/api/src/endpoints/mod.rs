@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod assistant;
 pub mod audit;
 pub mod auth;
 pub mod domains;
@@ -12,6 +13,7 @@ pub mod proxy;
 pub mod roles;
 pub mod settings;
 pub mod storage;
+pub mod updates;
 pub mod users;
 pub mod vpn;
 
@@ -89,6 +91,7 @@ use crate::state::AppState;
         apps::list_app_states,
         apps::get_app_state,
         apps::update_app,
+        apps::set_auto_update,
         apps::delete_app,
         apps::restart_app,
         apps::list_categories,
@@ -114,6 +117,7 @@ use crate::state::AppState;
         // Networking
         networking::get_network_topology,
         networking::get_network_stats,
+        networking::get_flow_classes,
         // Logs
         logs::get_pod_logs,
         logs::get_app_logs,
@@ -138,8 +142,14 @@ use crate::state::AppState;
         notifications::test_channel,
         notifications::list_events,
         notifications::update_event,
+        notifications::routing::list_routes,
+        notifications::routing::update_route,
+        notifications::quiet_hours::get_quiet_hours,
+        notifications::quiet_hours::update_quiet_hours,
         notifications::get_preferences,
         notifications::update_preference,
+        notifications::start_verification,
+        notifications::confirm_verification,
         notifications::list_logs,
         // Storage
         storage::browse_directory,
@@ -152,6 +162,24 @@ use crate::state::AppState;
         settings::list_settings,
         settings::get_setting,
         settings::update_setting,
+        // Auto-update settings
+        updates::get_update_settings,
+        updates::put_update_settings,
+        // AI assistant
+        assistant::get_status,
+        assistant::get_assistant_settings,
+        assistant::put_assistant_settings,
+        assistant::get_key,
+        assistant::put_key,
+        assistant::delete_key,
+        assistant::test_key,
+        assistant::list_conversations,
+        assistant::create_conversation,
+        assistant::get_conversation,
+        assistant::delete_conversation,
+        assistant::post_message,
+        assistant::run_action,
+        assistant::cancel_action,
         // Domains
         domains::list_domains,
         domains::get_domain,
@@ -211,6 +239,8 @@ use crate::state::AppState;
         (name = "Notifications", description = "Notification channels, events, and inbox"),
         (name = "Storage", description = "File storage management"),
         (name = "Settings", description = "System settings"),
+        (name = "Updates", description = "Automatic app update settings"),
+        (name = "Assistant", description = "AI assistant settings, API key, budget and chat"),
         (name = "Domains", description = "Domains, Dynamic DNS, and Let's Encrypt configuration"),
         (name = "OAuth", description = "OAuth provider configuration and login"),
         (name = "VPN", description = "VPN provider and app VPN configuration"),
@@ -229,7 +259,9 @@ pub fn create_router(state: AppState) -> Router {
         .with_state(state.clone());
 
     // Public routes (no auth required) - these already have state applied internally
-    let public_routes = Router::new().nest("/auth", auth::auth_routes(state.clone()));
+    let public_routes = Router::new()
+        .nest("/auth", auth::auth_routes(state.clone()))
+        .nest("/api/oauth", oauth::public_oauth_routes(state.clone()));
 
     // Protected API routes (auth required)
     let protected_api_routes = Router::new().nest("/api", api_routes(state.clone())).layer(
@@ -248,6 +280,8 @@ fn api_routes(state: AppState) -> Router {
         .nest("/users", users::users_routes(state.clone()))
         .nest("/roles", roles::roles_routes(state.clone()))
         .nest("/settings", settings::settings_routes(state.clone()))
+        .nest("/updates", updates::updates_routes(state.clone()))
+        .nest("/assistant", assistant::assistant_routes(state.clone()))
         .nest("/domains", domains::domains_routes(state.clone()))
         .nest("/monitoring", monitoring::monitoring_routes(state.clone()))
         .nest("/networking", networking::networking_routes(state.clone()))
@@ -259,7 +293,7 @@ fn api_routes(state: AppState) -> Router {
             "/notifications",
             notifications::notifications_routes(state.clone()),
         )
-        .nest("/oauth", oauth::oauth_routes(state.clone()))
+        .nest("/oauth", oauth::protected_oauth_routes(state.clone()))
         .nest("/vpn", vpn::vpn_routes(state.clone()))
         .nest("/proxy-auth", proxy::proxy_auth_routes(state.clone()))
         .route("/system/version", axum::routing::get(get_version))
@@ -319,4 +353,38 @@ async fn swagger_ui() -> Html<&'static str> {
 </body>
 </html>"#,
     )
+}
+
+/// A short private cache window for read-only responses. The dashboard
+/// re-renders the same panels far faster than this data changes, and without
+/// a window every repaint is a fresh round trip.
+pub fn short_cache(seconds: u32) -> (axum::http::header::HeaderName, axum::http::HeaderValue) {
+    let value = format!("private, max-age={seconds}, stale-while-revalidate=30");
+    (
+        axum::http::header::CACHE_CONTROL,
+        // The value is ASCII by construction, so the fallback is unreachable;
+        // declining to cache is the safe way to say so without panicking.
+        axum::http::HeaderValue::from_str(&value)
+            .unwrap_or(axum::http::HeaderValue::from_static("no-cache")),
+    )
+}
+
+#[cfg(test)]
+mod cache_header_tests {
+    use super::*;
+
+    #[test]
+    fn short_cache_allows_reuse_and_background_revalidation() {
+        let (name, value) = short_cache(5);
+        assert_eq!(name, axum::http::header::CACHE_CONTROL);
+        let rendered = value.to_str().expect("header is ascii");
+        assert!(rendered.contains("max-age=5"), "{rendered}");
+        // A dashboard repaints the same panels repeatedly; let the browser
+        // serve the previous answer while it fetches a fresh one.
+        assert!(rendered.contains("stale-while-revalidate"), "{rendered}");
+        assert!(
+            rendered.contains("private"),
+            "monitoring data is per user: {rendered}"
+        );
+    }
 }

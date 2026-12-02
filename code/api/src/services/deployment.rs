@@ -3,8 +3,8 @@ use std::fs;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
-use k8s_openapi::api::core::v1::{Namespace, PersistentVolumeClaim, Secret, Service};
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
+use k8s_openapi::api::core::v1::{Namespace, PersistentVolumeClaim, Pod, Secret, Service};
 use kube::api::{Api, DeleteParams, ListParams};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use crate::services::catalog::{kubarr_system_component, lifecycle_for_app_name, 
 use crate::services::gpu::{self, GpuSelection};
 use crate::services::helm_process;
 use crate::services::install_options::{self, InstallStorage};
+use crate::services::managed_key;
 use crate::services::storage_config::{self, PersistedStorageConfig};
 use crate::services::vpn;
 use crate::services::K8sClient;
@@ -86,7 +87,7 @@ impl<'a> DeploymentManager<'a> {
     }
 
     /// Get the OCI chart reference for an app
-    fn get_chart_ref(&self, app_name: &str) -> String {
+    pub fn chart_ref(&self, app_name: &str) -> String {
         format!("{}/{}", CONFIG.charts.registry, app_name)
     }
 
@@ -199,6 +200,64 @@ impl<'a> DeploymentManager<'a> {
             .transpose()
     }
 
+    /// Helm history of an app's release as `(revision, status)`, ascending.
+    pub fn release_revisions(&self, app_name: &str) -> Result<Vec<(u32, String)>> {
+        let lifecycle = lifecycle_for_app_name(app_name);
+        let output = self.run_helm_command(&[
+            "history",
+            lifecycle.release_name.as_str(),
+            "-n",
+            lifecycle.release_namespace.as_str(),
+            "-o",
+            "json",
+        ])?;
+        parse_history(output.as_bytes())
+    }
+
+    /// `helm history` with the chart and app version of each revision.
+    pub fn release_history(&self, app_name: &str) -> Result<Vec<HelmRevision>> {
+        let lifecycle = lifecycle_for_app_name(app_name);
+        let output = self.run_helm_command(&[
+            "history",
+            lifecycle.release_name.as_str(),
+            "-n",
+            lifecycle.release_namespace.as_str(),
+            "-o",
+            "json",
+        ])?;
+        parse_release_history(output.as_bytes())
+    }
+
+    /// Highest revision below the current one that was deployed or superseded.
+    pub fn previous_deployed_revision(&self, app_name: &str) -> Result<Option<u32>> {
+        Ok(previous_deployed(&self.release_revisions(app_name)?))
+    }
+
+    pub fn rollback_release(&self, app_name: &str, revision: u32) -> Result<()> {
+        let lifecycle = lifecycle_for_app_name(app_name);
+        let revision = revision.to_string();
+        self.run_helm_command(&rollback_args(
+            lifecycle.release_name.as_str(),
+            &revision,
+            lifecycle.release_namespace.as_str(),
+        ))?;
+        Ok(())
+    }
+
+    pub fn values_at(&self, app_name: &str, revision: u32) -> Result<String> {
+        let lifecycle = lifecycle_for_app_name(app_name);
+        let revision = revision.to_string();
+        self.run_helm_command(&[
+            "get",
+            "values",
+            lifecycle.release_name.as_str(),
+            "-n",
+            lifecycle.release_namespace.as_str(),
+            "--revision",
+            &revision,
+        ])
+    }
+
     /// Deploy an application using Helm
     pub async fn deploy_app(
         &self,
@@ -280,9 +339,9 @@ impl<'a> DeploymentManager<'a> {
                 "Cannot grant private config proof without a fresh private claim".into(),
             ));
         }
-        if request.gpu.is_some() && !matches!(request.app_name.as_str(), "plex" | "jellyfin") {
+        if request.gpu.is_some() && !gpu::chart_supports_gpu(&request.app_name) {
             return Err(AppError::BadRequest(
-                "GPU is supported only for Plex and Jellyfin".into(),
+                "This application's chart offers no GPU selection".into(),
             ));
         }
         if request.gpu.is_some() {
@@ -316,7 +375,7 @@ impl<'a> DeploymentManager<'a> {
         }
         let cleanup_unassigned_vpn_secret = self.db.is_some() && vpn_config.is_none();
 
-        let chart_ref = self.get_chart_ref(&request.app_name);
+        let chart_ref = self.chart_ref(&request.app_name);
         let lifecycle = lifecycle_for_app_name(&request.app_name);
         let release = lifecycle.release_name.as_str();
         let release_namespace = lifecycle.release_namespace.as_str();
@@ -357,6 +416,23 @@ impl<'a> DeploymentManager<'a> {
         } else {
             // VPN credentials must exist before Helm renders an app release.
             self.k8s.ensure_namespace(namespace).await?;
+            // The gluetun sidecar needs NET_ADMIN and a hostPath, which the
+            // cluster's default `baseline` Pod Security forbids.
+            let privileged = vpn_config.is_some();
+            if let Err(error) = self
+                .k8s
+                .set_namespace_pod_security(namespace, privileged)
+                .await
+            {
+                // Without VPN this only removes labels, so it must not block
+                // a deploy that would otherwise succeed.
+                if privileged {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    "Failed to clear Pod Security labels on namespace {namespace}: {error}"
+                );
+            }
             false
         };
 
@@ -371,10 +447,18 @@ impl<'a> DeploymentManager<'a> {
             helm_args.extend(["--version", version]);
         }
         if request.reuse_values {
-            helm_args.push("--reuse-values");
+            // Not --reuse-values: that replays the previous release's values
+            // and never merges the new chart's defaults, so a values key the
+            // chart gained in this revision is simply absent and a template
+            // that reads it dies with `nil pointer evaluating interface
+            // {}.storage`. Every chart that gained the kubarr.storage block
+            // failed its first upgrade that way. Resetting to the new chart's
+            // defaults and reapplying the user's own values keeps the
+            // overrides while letting new defaults through.
+            helm_args.push("--reset-then-reuse-values");
         }
         if request.wait {
-            helm_args.extend(["--wait=legacy", "--rollback-on-failure", "--timeout", "10m"]);
+            helm_args.extend(helm_wait_args(request.reuse_values));
         }
 
         // Collect --set arguments
@@ -382,7 +466,7 @@ impl<'a> DeploymentManager<'a> {
         // an API-created namespace must never be adopted by the chart.
         let mut set_args: Vec<String> =
             namespace_helm_values(namespace, helm_owns_namespace).into();
-        if matches!(request.app_name.as_str(), "plex" | "jellyfin") {
+        if gpu::chart_supports_gpu(&request.app_name) {
             // An omitted GPU on update preserves the release; install and explicit null
             // both reset previously reused managed values.
             if !request.reuse_values || request.gpu.is_some() {
@@ -392,6 +476,7 @@ impl<'a> DeploymentManager<'a> {
                         .as_ref()
                         .and_then(Option::as_ref)
                         .zip(gpu_hostname.as_deref()),
+                    &gpu::resource_roots(&request.app_name),
                 )?);
             }
         }
@@ -471,6 +556,26 @@ impl<'a> DeploymentManager<'a> {
             // previous assignment can leave the VPN sidecar enabled.
             set_args.push("vpn.enabled=false".to_string());
             set_args.push("vpn.secretName=".to_string());
+        }
+
+        // Applications that must agree on a key before either has run get it
+        // from Kubarr: Jellyfin and the managers that refresh its library,
+        // SABnzbd and the managers that queue downloads with it, Prowlarr and
+        // Bazarr and the managers that register with them. Each Secret
+        // must exist before Helm renders a Pod that mounts it.
+        for link in managed_key::ALL {
+            if !link.applies_to(&request.app_name) {
+                continue;
+            }
+            let secret_name = match self.db {
+                Some(db) => {
+                    let key = link.api_key(db).await?;
+                    link.ensure_secret(self.k8s, namespace, &key).await?;
+                    Some(link.secret_name)
+                }
+                None => None,
+            };
+            set_args.push(link.helm_values(secret_name));
         }
 
         // Add custom config
@@ -682,19 +787,53 @@ impl<'a> DeploymentManager<'a> {
 
     /// Get list of deployed app names.
     pub async fn get_deployed_apps(&self) -> Vec<String> {
-        let mut deployed_apps = Vec::new();
-        for app in self
+        let candidates: Vec<String> = self
             .catalog
             .get_all_apps()
             .into_iter()
             .filter(|app| !app.is_hidden)
-        {
-            if self.check_app_deployed(&app.name).await {
-                deployed_apps.push(app.name.clone());
-            }
-        }
+            .map(|app| app.name.clone())
+            .collect();
 
-        deployed_apps
+        // One namespace list replaces a GET per catalog app; only apps whose
+        // namespace exists need a workload check.
+        let namespaces: Api<Namespace> = Api::all(self.k8s.client().clone());
+        let existing: Option<std::collections::HashSet<String>> = namespaces
+            .list(&ListParams::default())
+            .await
+            .ok()
+            .map(|list| {
+                list.items
+                    .into_iter()
+                    .filter_map(|ns| ns.metadata.name)
+                    .collect()
+            });
+        let candidates: Vec<String> = match existing {
+            Some(existing) => candidates
+                .into_iter()
+                .filter(|name| existing.contains(&lifecycle_for_app_name(name).namespace))
+                .collect(),
+            None => candidates,
+        };
+
+        // Workload checks are independent K8s GETs; run them together. Helm
+        // metadata never turns a present app into "not_found", so skip the
+        // helm subprocess here.
+        let checks = candidates.iter().map(|name| async move {
+            let deployed = match self
+                .app_health_with_metadata_command(name, |_| Ok(None))
+                .await
+            {
+                Ok(health) => health["status"].as_str() != Some("not_found"),
+                Err(_) => false,
+            };
+            deployed.then(|| name.clone())
+        });
+        futures_util::future::join_all(checks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     pub async fn check_app_deployed(&self, app_name: &str) -> bool {
@@ -728,10 +867,10 @@ impl<'a> DeploymentManager<'a> {
                         None => false,
                     }
                 }
-                crate::services::catalog::SystemComponentWorkloadKind::StatefulSet => {
+                crate::services::catalog::SystemComponentWorkloadKind::CnpgCluster => {
                     match component.workload_name {
                         Some(workload_name) => self
-                            .check_statefulset_ready(component.namespace, workload_name)
+                            .check_cnpg_cluster_ready(component.namespace, workload_name)
                             .await
                             .unwrap_or(false),
                         None => false,
@@ -790,9 +929,9 @@ impl<'a> DeploymentManager<'a> {
                 let healthy = self.check_daemonset_ready(namespace, name).await?;
                 Ok(single_workload_health("DaemonSet", name, healthy))
             }
-            (Some("statefulset"), Some(name)) => {
-                let healthy = self.check_statefulset_ready(namespace, name).await?;
-                Ok(single_workload_health("StatefulSet", name, healthy))
+            (Some("cnpgcluster"), Some(name)) => {
+                let healthy = self.check_cnpg_cluster_ready(namespace, name).await?;
+                Ok(single_workload_health("Cluster", name, healthy))
             }
             (Some("static"), _) => Ok(serde_json::json!({
                 "status": "healthy",
@@ -828,24 +967,14 @@ impl<'a> DeploymentManager<'a> {
         Ok(available >= desired && desired > 0)
     }
 
-    pub async fn check_statefulset_ready(
-        &self,
-        namespace: &str,
-        statefulset_name: &str,
-    ) -> Result<bool> {
-        let statefulsets: Api<StatefulSet> = Api::namespaced(self.k8s.client().clone(), namespace);
-        let statefulset = statefulsets.get(statefulset_name).await?;
-        let desired = statefulset
-            .spec
-            .as_ref()
-            .and_then(|s| s.replicas)
-            .unwrap_or(1);
-        let ready = statefulset
-            .status
-            .as_ref()
-            .and_then(|s| s.ready_replicas)
-            .unwrap_or(0);
-        Ok(ready >= desired && desired > 0)
+    /// A CloudNativePG cluster is ready when it has instance Pods and every
+    /// one of them is Ready. CNPG creates the Pods directly (no StatefulSet),
+    /// and reading Pods needs no RBAC on the `postgresql.cnpg.io` API.
+    pub async fn check_cnpg_cluster_ready(&self, namespace: &str, cluster: &str) -> Result<bool> {
+        let pods: Api<Pod> = Api::namespaced(self.k8s.client().clone(), namespace);
+        let selector = format!("cnpg.io/cluster={cluster},cnpg.io/podRole=instance");
+        let instances = pods.list(&ListParams::default().labels(&selector)).await?;
+        Ok(cnpg_instances_ready(&instances.items))
     }
 
     pub async fn check_daemonset_ready(
@@ -1045,6 +1174,22 @@ pub fn media_storage_helm_values(storage: &PersistedStorageConfig) -> Result<Vec
     Ok(values)
 }
 
+/// At least one instance, and every instance Pod Ready. A Pending instance
+/// (for example one pinned to a lost node's volume) keeps the cluster unready.
+fn cnpg_instances_ready(pods: &[Pod]) -> bool {
+    !pods.is_empty()
+        && pods.iter().all(|pod| {
+            pod.status
+                .as_ref()
+                .and_then(|status| status.conditions.as_ref())
+                .is_some_and(|conditions| {
+                    conditions
+                        .iter()
+                        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+                })
+        })
+}
+
 fn single_workload_health(kind: &str, name: &str, healthy: bool) -> serde_json::Value {
     serde_json::json!({
         "status": if healthy { "healthy" } else { "unhealthy" },
@@ -1132,29 +1277,139 @@ fn validate_custom_config(custom_config: &HashMap<String, String>) -> Result<()>
             "custom_config key '{key}' contains a managed VPN assignment; use VPN settings instead"
         )));
     }
+    for link in managed_key::ALL {
+        let root = link.helm_root;
+        if let Some((key, _)) = custom_config.iter().find(|(key, value)| {
+            is_managed_helm_key(key, root) || value_injects_managed_helm_assignment(value, root)
+        }) {
+            return Err(AppError::BadRequest(format!(
+                "custom_config key '{key}' {}",
+                link.refusal
+            )));
+        }
+    }
     Ok(())
 }
 
 fn is_vpn_helm_key(key: &str) -> bool {
+    is_managed_helm_key(key, "vpn")
+}
+
+fn is_managed_helm_key(key: &str, root: &str) -> bool {
     // Helm accepts both dotted paths and list-index paths. A comma can begin a
     // second assignment in --set, so inspect each unescaped assignment too.
     key.split(',').any(|part| {
         let part = part.trim_start();
-        part == "vpn" || part.starts_with("vpn.") || part.starts_with("vpn[")
+        part == root
+            || part
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
     })
 }
 
 fn value_injects_vpn_helm_assignment(value: &str) -> bool {
+    value_injects_managed_helm_assignment(value, "vpn")
+}
+
+fn value_injects_managed_helm_assignment(value: &str, root: &str) -> bool {
     // Helm's --set parser treats commas as assignment separators, including in
     // list-like values. Be conservative around escaped commas too: accepting a
-    // literal is less important than allowing a managed VPN override.
+    // literal is less important than allowing a managed override.
     value.split(',').skip(1).any(|segment| {
         let segment = segment.trim_start().trim_start_matches('{').trim_start();
         let Some((key, _)) = segment.split_once('=') else {
             return false;
         };
-        is_vpn_helm_key(key.trim())
+        is_managed_helm_key(key.trim(), root)
     })
+}
+
+/// Wait flags for install/update. Updates omit `--rollback-on-failure`: Kubarr
+/// captures diagnostics first and then rolls back itself.
+fn helm_wait_args(update: bool) -> Vec<&'static str> {
+    let mut args = vec!["--wait=legacy"];
+    if !update {
+        args.push("--rollback-on-failure");
+    }
+    args.extend(["--timeout", "10m"]);
+    args
+}
+
+fn rollback_args<'a>(release: &'a str, revision: &'a str, namespace: &'a str) -> Vec<&'a str> {
+    vec![
+        "rollback",
+        release,
+        revision,
+        "-n",
+        namespace,
+        "--wait",
+        "--timeout",
+        "10m",
+    ]
+}
+
+#[derive(Deserialize)]
+struct HistoryEntry {
+    revision: u32,
+    status: String,
+}
+
+/// One revision of a Helm release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HelmRevision {
+    pub revision: u32,
+    pub status: String,
+    /// `<chart name>-<chart version>`, as Helm reports it.
+    #[serde(default)]
+    pub chart: String,
+    #[serde(default)]
+    pub app_version: String,
+    /// e.g. "Upgrade complete" or "Rollback to 3".
+    #[serde(default)]
+    pub description: String,
+}
+
+impl HelmRevision {
+    /// The chart version from `chart` (the part after the name, which is
+    /// where the first `-<digit>` starts).
+    pub fn chart_version(&self) -> Option<String> {
+        let bytes = self.chart.as_bytes();
+        (1..bytes.len())
+            .find(|&i| bytes[i - 1] == b'-' && bytes[i].is_ascii_digit())
+            .map(|i| self.chart[i..].to_string())
+    }
+}
+
+/// Parse `helm history -o json` with chart details, ascending by revision.
+pub fn parse_release_history(bytes: &[u8]) -> Result<Vec<HelmRevision>> {
+    let mut entries: Vec<HelmRevision> = serde_json::from_slice(bytes)
+        .map_err(|error| AppError::Internal(format!("Invalid Helm history: {error}")))?;
+    entries.sort_by_key(|e| e.revision);
+    Ok(entries)
+}
+
+/// Parse `helm history -o json` into `(revision, status)` ascending.
+fn parse_history(bytes: &[u8]) -> Result<Vec<(u32, String)>> {
+    let entries: Vec<HistoryEntry> = serde_json::from_slice(bytes)
+        .map_err(|error| AppError::Internal(format!("Invalid Helm history: {error}")))?;
+    let mut revisions: Vec<_> = entries
+        .into_iter()
+        .map(|e| (e.revision, e.status))
+        .collect();
+    revisions.sort_by_key(|(revision, _)| *revision);
+    Ok(revisions)
+}
+
+/// Highest revision below the current (last) one that was deployed or superseded.
+fn previous_deployed(revisions: &[(u32, String)]) -> Option<u32> {
+    let current = revisions.last()?.0;
+    revisions
+        .iter()
+        .rev()
+        .find(|(revision, status)| {
+            *revision < current && matches!(status.as_str(), "deployed" | "superseded")
+        })
+        .map(|(revision, _)| *revision)
 }
 
 fn helm_upgrade_install_args<'a>(
@@ -1186,6 +1441,35 @@ mod deployment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn instance(ready: Option<&str>) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "kubarr-db-1"},
+            "status": {"conditions": ready.map(|status| vec![
+                serde_json::json!({"type": "Ready", "status": status})
+            ])}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cnpg_cluster_is_ready_only_when_every_instance_is() {
+        assert!(!cnpg_instances_ready(&[]), "no instances is not ready");
+        assert!(cnpg_instances_ready(&[instance(Some("True"))]));
+        assert!(cnpg_instances_ready(&[
+            instance(Some("True")),
+            instance(Some("True"))
+        ]));
+        // A Pending instance has no Ready condition at all.
+        assert!(!cnpg_instances_ready(&[
+            instance(Some("True")),
+            instance(None)
+        ]));
+        assert!(!cnpg_instances_ready(&[
+            instance(Some("True")),
+            instance(Some("False"))
+        ]));
+    }
 
     // -------------------------------------------------------------------------
     // DeploymentRequest deserialization

@@ -76,6 +76,12 @@ test.describe('real settings and VPN (configuration only)', () => {
     await page.goto('/settings?section=general');
     const registration = page.getByRole('switch', { name: 'Allow Open Registration', exact: true });
     const approval = page.getByRole('switch', { name: 'Require Admin Approval', exact: true });
+    // The switches report aria-checked="mixed" until /api/settings resolves.
+    // Sampling the baseline before that reads "not true" off a page that has
+    // loaded nothing, and the rest of the test then chases a value the server
+    // never held.
+    await expect(registration).not.toHaveAttribute('aria-checked', 'mixed');
+    await expect(approval).not.toHaveAttribute('aria-checked', 'mixed');
     const originalRegistration = await registration.getAttribute('aria-checked') === 'true';
     const originalApproval = await approval.getAttribute('aria-checked') === 'true';
 
@@ -117,6 +123,7 @@ test.describe('real settings and VPN (configuration only)', () => {
     const original = baseline.find(event => event.event_type === 'user_login') ?? baseline[0];
     expect(original).toBeTruthy();
     await page.goto('/settings?section=notifications');
+    await page.getByRole('tab', { name: /^What you get/ }).click();
     const label = original.event_type.split('_').map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
     const toggle = page.getByRole('switch', { name: `${label} notifications`, exact: true });
     const severity = page.getByRole('combobox', { name: `${label} severity`, exact: true });
@@ -135,6 +142,7 @@ test.describe('real settings and VPN (configuration only)', () => {
       return events.find(event => event.event_type === original.event_type);
     }).toMatchObject({ enabled: !original.enabled, severity: changedSeverity });
     await page.reload();
+    await page.getByRole('tab', { name: /^What you get/ }).click();
     await expect(toggle).toHaveAttribute('aria-checked', String(!original.enabled));
     await expect(severity).toHaveValue(changedSeverity);
 
@@ -177,7 +185,7 @@ test.describe('real settings and VPN (configuration only)', () => {
     await page.getByPlaceholder('My VPN').fill(renamed);
     await page.getByRole('switch', { name: 'Enabled', exact: true }).click();
     await page.getByRole('switch', { name: 'Kill Switch', exact: true }).click();
-    await page.getByPlaceholder('10.0.0.0/8,172.16.0.0/12,192.168.0.0/16').fill('10.42.0.0/16');
+    await page.getByLabel('Allowed Subnets', { exact: true }).fill('10.42.0.0/16');
     // The current form asks for the key again while editing; use fresh disposable test data.
     await page.getByPlaceholder('(unchanged)').fill(wireGuardKey());
     const saved = page.waitForResponse(response => response.request().method() === 'PUT' && /\/api\/vpn\/providers\/\d+$/.test(response.url()));

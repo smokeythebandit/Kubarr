@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use k8s_openapi::api::core::v1::{
-    ContainerStatus as K8sContainerStatus, NFSVolumeSource, Namespace, PersistentVolume,
+    ContainerStatus as K8sContainerStatus, Event, NFSVolumeSource, Namespace, PersistentVolume,
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeSpec, Pod, PodSpec,
     PodStatus as K8sPodStatus, Secret, Service, VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
-    api::{Api, ListParams, PostParams},
+    api::{Api, ListParams, Patch, PatchParams, PostParams},
     config::{Config, KubeConfigOptions, Kubeconfig},
     Client,
 };
@@ -16,6 +16,15 @@ use serde::Deserialize;
 
 use crate::config::CONFIG;
 use crate::error::{AppError, Result};
+
+fn event_time(event: &Event) -> Option<k8s_openapi::jiff::Timestamp> {
+    event
+        .last_timestamp
+        .as_ref()
+        .map(|t| t.0)
+        .or_else(|| event.event_time.as_ref().map(|t| t.0))
+        .or_else(|| event.metadata.creation_timestamp.as_ref().map(|t| t.0))
+}
 
 /// Kubernetes client manager
 pub struct K8sClient {
@@ -224,6 +233,15 @@ impl K8sClient {
         Ok(pod_list.items)
     }
 
+    /// Events in a namespace, oldest first, keeping only the newest `limit`.
+    pub async fn list_events(&self, namespace: &str, limit: usize) -> Result<Vec<Event>> {
+        let events: Api<Event> = Api::namespaced(self.client.clone(), namespace);
+        let mut items = events.list(&ListParams::default()).await?.items;
+        items.sort_by_key(event_time);
+        let skip = items.len().saturating_sub(limit);
+        Ok(items.split_off(skip))
+    }
+
     /// Get a specific pod by name
     pub async fn get_pod(&self, namespace: &str, pod_name: &str) -> Result<Pod> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
@@ -256,11 +274,60 @@ impl K8sClient {
         Ok(logs)
     }
 
+    /// Logs of the previous (crashed) instance of a container.
+    pub async fn get_previous_pod_logs(
+        &self,
+        pod_name: &str,
+        namespace: &str,
+        container: &str,
+        tail_lines: i32,
+    ) -> Result<String> {
+        use kube::api::LogParams;
+
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let log_params = LogParams {
+            tail_lines: Some(tail_lines as i64),
+            container: Some(container.to_string()),
+            previous: true,
+            ..Default::default()
+        };
+        Ok(pods.logs(pod_name, &log_params).await?)
+    }
+
     /// Get a secret from a namespace
     pub async fn get_secret(&self, namespace: &str, secret_name: &str) -> Result<Secret> {
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
         let secret = secrets.get(secret_name).await?;
         Ok(secret)
+    }
+
+    /// Make a namespace's Pod Security level follow its VPN state. The gluetun
+    /// sidecar needs NET_ADMIN and a hostPath, which the cluster default
+    /// (`baseline`) rejects, so VPN namespaces are labelled `privileged`;
+    /// otherwise the labels are removed (merge-patch `null`) to restore it.
+    pub async fn set_namespace_pod_security(
+        &self,
+        namespace: &str,
+        privileged: bool,
+    ) -> Result<()> {
+        let namespaces: Api<Namespace> = Api::all(self.client.clone());
+        let level = if privileged {
+            serde_json::json!("privileged")
+        } else {
+            serde_json::Value::Null
+        };
+        let patch = serde_json::json!({"metadata": {"labels": {
+            "pod-security.kubernetes.io/enforce": level,
+            "pod-security.kubernetes.io/audit": level,
+            "pod-security.kubernetes.io/warn": level,
+        }}});
+        namespaces
+            .patch(namespace, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(|error| {
+                AppError::Internal(format!("Failed to set namespace Pod Security: {error}"))
+            })?;
+        Ok(())
     }
 
     /// Ensure a namespace exists before creating namespaced resources in it.
@@ -541,7 +608,7 @@ fn regular_container_statuses(spec: &PodSpec, status: &K8sPodStatus) -> Vec<PodC
     containers
 }
 
-fn pod_status_from_pod(pod: Pod, namespace: &str) -> PodStatus {
+pub(crate) fn pod_status_from_pod(pod: Pod, namespace: &str) -> PodStatus {
     let metadata = pod.metadata;
     let spec = pod.spec.unwrap_or_default();
     let status = pod.status.unwrap_or_default();
@@ -593,7 +660,7 @@ fn pod_status_from_pod(pod: Pod, namespace: &str) -> PodStatus {
     }
 }
 
-fn format_age(total_seconds: i64) -> String {
+pub(crate) fn format_age(total_seconds: i64) -> String {
     if total_seconds < 60 {
         format!("{}s", total_seconds)
     } else if total_seconds < 3600 {

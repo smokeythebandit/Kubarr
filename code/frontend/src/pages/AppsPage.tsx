@@ -7,17 +7,19 @@ import { vpnApi, appVpnApi } from '../api/vpn'
 import type { VpnProvider } from '../api/vpn'
 import { VpnProviderForm } from '../components/vpn/VpnProviderForm'
 import { AppIcon, useIconColors } from '../components/AppIcon'
+import { AskAssistantButton } from '../components/assistant/AssistantPanel'
 import { OperationQueue } from '../components/OperationQueue'
 import { GpuSelectionForm } from '../components/GpuInstallDialog'
 import { InstallWizard } from '../components/InstallWizard'
 import type { GpuSelection } from '../types'
 import { useAuth } from '../contexts/AuthContext'
 import { useMonitoring } from '../contexts/MonitoringContext'
-import type { AppConfig, AppOperation, DeploymentRequest } from '../types'
+import type { AppConfig, AppOperation, AppState, DeploymentRequest } from '../types'
 import type { ServiceEndpoint } from '../types/monitoring'
 
 type FilterType = 'all' | 'installed' | 'healthy' | 'unhealthy' | 'available' | 'updates'
 type AppsTab = 'catalog' | 'operations'
+type CardView = 'cards' | 'compact'
 
 type OperationState = 'installing' | 'updating' | 'deleting' | 'restarting' | 'error'
 
@@ -137,6 +139,10 @@ interface AppCardComponentProps {
   updateAvailable: boolean
   isOperationPending: boolean
   canInstall: boolean
+  canDelete: boolean
+  /** False when the user's roles do not grant access to this app. */
+  canOpen: boolean
+  compact?: boolean
 }
 
 function AppCardComponent({
@@ -152,7 +158,10 @@ function AppCardComponent({
   onClick,
   updateAvailable,
   isOperationPending,
-  canInstall
+  canInstall,
+  canDelete,
+  canOpen,
+  compact = false
 }: AppCardComponentProps) {
   const colors = useIconColors(app.name)
   const displayColors = colors.length > 0
@@ -194,43 +203,121 @@ function AppCardComponent({
     ? `0 8px 24px ${toRgba(primaryColor, colors.length > 0 ? 0.25 : 0.16)}, 0 0 0 2px ${toRgba(primaryColor, colors.length > 0 ? 0.3 : 0.16)}`
     : '0 8px 24px rgba(59,130,246,0.15), 0 0 0 2px rgba(59,130,246,0.2)'
 
+  const cardClassName = `group relative bg-white dark:bg-gray-800/90 rounded-xl border backdrop-blur-sm transition-all duration-200 overflow-hidden cursor-pointer ${
+    compact ? 'hover:-translate-y-0.5' : 'hover:-translate-y-1'
+  } ${
+    isSelected
+      ? `border-blue-400/60 dark:border-blue-500/40 ${compact ? '-translate-y-0.5' : '-translate-y-1'}`
+      : 'border-gray-200/60 dark:border-gray-700/60'
+  }`
+  const cardStyle: React.CSSProperties = {
+    ...glassStyle,
+    boxShadow: isSelected ? selectedShadow : baseShadow,
+  }
+  const handleMouseEnter = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isSelected && hoverShadow) {
+      e.currentTarget.style.boxShadow = hoverShadow
+    }
+  }
+  const handleMouseLeave = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isSelected) {
+      e.currentTarget.style.boxShadow = baseShadow || ''
+    }
+  }
+  const statusBar = (isInstalled || app.is_system) && (
+    <div
+      className={`h-1 w-full ${
+        effectiveState === 'installing' || effectiveState === 'updating' || effectiveState === 'deleting' || effectiveState === 'restarting'
+          ? 'bg-gradient-to-r from-blue-400 via-blue-500 to-blue-400 animate-pulse'
+          : effectiveState === 'error'
+          ? 'bg-red-500'
+          : isHealthy
+          ? 'bg-green-500'
+          : 'bg-yellow-500'
+      }`}
+    />
+  )
+
+  // Compact view: same glass card, one row high. Open or Install stays on the
+  // card; everything else is in the detail panel.
+  if (compact) {
+    const busy = effectiveState === 'installing' || effectiveState === 'updating' || effectiveState === 'deleting' || effectiveState === 'restarting' || effectiveState === 'loading'
+    const busyText = effectiveState === 'updating' ? 'Updating' : effectiveState === 'installing' ? 'Installing' : effectiveState === 'restarting' ? 'Restarting' : effectiveState === 'deleting' ? 'Removing' : 'Loading'
+    const iconButton = 'w-9 h-9 flex items-center justify-center rounded-lg transition-colors shadow-sm'
+
+    let status: JSX.Element
+    if (busy) {
+      status = <><span className="w-1.5 h-1.5 flex-shrink-0 rounded-full bg-blue-500 animate-pulse" />{busyText}…</>
+    } else if (effectiveState === 'error') {
+      status = <><span className="w-1.5 h-1.5 flex-shrink-0 rounded-full bg-red-500" /><span className="text-red-500 dark:text-red-400">Error</span></>
+    } else if (effectiveState === 'installed') {
+      status = <><span className={`w-1.5 h-1.5 flex-shrink-0 rounded-full ${isHealthy ? 'bg-green-500' : 'bg-yellow-500'}`} />{isHealthy ? 'Healthy' : 'Unhealthy'}{app.is_system && ' · System'}</>
+    } else if (app.is_system) {
+      status = <>System</>
+    } else {
+      status = <span className="truncate">{app.description}</span>
+    }
+
+    let action: JSX.Element | null = null
+    if (busy) {
+      action = (
+        <button disabled aria-label={`${busyText} ${app.display_name}`} className={`${iconButton} bg-gray-100 dark:bg-gray-700/50 text-gray-400 cursor-not-allowed`}>
+          <svg className="w-4 h-4 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+        </button>
+      )
+    } else if (effectiveState === 'installed' && app.is_browseable && canOpen) {
+      action = (
+        <button onClick={onOpen} aria-label={`Open ${app.display_name}`} title="Open" className={`${iconButton} bg-blue-600 hover:bg-blue-500 text-white`}>
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+          </svg>
+        </button>
+      )
+    } else if (!app.is_system && canInstall && (effectiveState === 'idle' || effectiveState === 'error')) {
+      action = (
+        <button onClick={onInstall} aria-label={`${effectiveState === 'error' ? 'Retry install' : 'Install'} ${app.display_name}`} title={effectiveState === 'error' ? 'Retry install' : 'Install'}
+          className={`${iconButton} bg-white/80 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-blue-600 dark:text-blue-400 hover:bg-blue-600 hover:text-white hover:border-blue-600`}>
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+          </svg>
+        </button>
+      )
+    }
+
+    return (
+      <div className={cardClassName} style={cardStyle} onMouseEnter={handleMouseEnter} onMouseLeave={handleMouseLeave} onClick={onClick}>
+        {statusBar}
+        <div className="p-3 flex items-center gap-3">
+          <div className="relative flex-shrink-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)] dark:drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]">
+            <AppIcon appName={app.name} size={44} className="rounded-xl shadow-lg" />
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="font-semibold text-gray-900 dark:text-white truncate">{app.display_name}</h3>
+              {updateAvailable && effectiveState === 'installed' && (
+                <span className="flex-shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">Update</span>
+              )}
+            </div>
+            <p className="mt-0.5 flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400 truncate">{status}</p>
+          </div>
+          {action && <div className="flex-shrink-0" onClick={(e) => e.stopPropagation()}>{action}</div>}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
-      className={`group relative bg-white dark:bg-gray-800/90 rounded-xl border backdrop-blur-sm hover:-translate-y-1 transition-all duration-200 overflow-hidden cursor-pointer ${
-        isSelected
-          ? 'border-blue-400/60 dark:border-blue-500/40 -translate-y-1'
-          : 'border-gray-200/60 dark:border-gray-700/60'
-      }`}
-      style={{
-        ...glassStyle,
-        boxShadow: isSelected ? selectedShadow : baseShadow,
-      }}
-      onMouseEnter={(e) => {
-        if (!isSelected && hoverShadow) {
-          e.currentTarget.style.boxShadow = hoverShadow
-        }
-      }}
-      onMouseLeave={(e) => {
-        if (!isSelected) {
-          e.currentTarget.style.boxShadow = baseShadow || ''
-        }
-      }}
+      className={cardClassName}
+      style={cardStyle}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       onClick={onClick}
     >
       {/* Status indicator bar at top */}
-      {(isInstalled || app.is_system) && (
-        <div
-          className={`h-1 w-full ${
-            effectiveState === 'installing' || effectiveState === 'updating' || effectiveState === 'deleting' || effectiveState === 'restarting'
-              ? 'bg-gradient-to-r from-blue-400 via-blue-500 to-blue-400 animate-pulse'
-              : effectiveState === 'error'
-              ? 'bg-red-500'
-              : isHealthy
-              ? 'bg-green-500'
-              : 'bg-yellow-500'
-          }`}
-        />
-      )}
+      {statusBar}
 
       <div className="p-5">
         <div className="flex items-start gap-4">
@@ -328,7 +415,7 @@ function AppCardComponent({
             </button>
           ) : effectiveState === 'installed' ? (
             <>
-              {app.is_browseable && (
+              {app.is_browseable && canOpen && (
                 <button
                   onClick={onOpen}
                   className="flex-1 bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium py-2.5 px-4 rounded-lg transition-colors flex items-center justify-center gap-2"
@@ -339,29 +426,36 @@ function AppCardComponent({
                   Open
                 </button>
               )}
-              {updateAvailable && (
+              {updateAvailable && canInstall && (
                 <button
                   onClick={onUpdate}
                   disabled={isOperationPending}
-                  className={`${!app.is_browseable && app.is_system ? 'w-full' : 'flex-1'} bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-100 dark:disabled:bg-gray-800 disabled:cursor-not-allowed text-white disabled:text-gray-500 text-sm font-medium py-2.5 px-4 rounded-lg transition-colors flex items-center justify-center gap-2`}
+                  className={`${!(app.is_browseable && canOpen) && app.is_system ? 'w-full' : 'flex-1'} bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-100 dark:disabled:bg-gray-800 disabled:cursor-not-allowed text-white disabled:text-gray-500 text-sm font-medium py-2.5 px-4 rounded-lg transition-colors flex items-center justify-center gap-2`}
                 >
                   Update
                 </button>
               )}
-              {!app.is_system && (
+              {!app.is_system && canDelete && (
                 <button
                   onClick={onDelete}
                   disabled={isOperationPending}
-                  className={`${!app.is_browseable ? 'w-full' : ''} bg-gray-100 dark:bg-gray-700/50 hover:bg-red-600 disabled:bg-gray-100 dark:disabled:bg-gray-800 disabled:cursor-not-allowed text-gray-600 dark:text-gray-300 hover:text-white text-sm font-medium py-2.5 px-4 rounded-lg transition-colors flex items-center justify-center gap-2`}
+                  className={`${!(app.is_browseable && canOpen) ? 'w-full' : ''} bg-gray-100 dark:bg-gray-700/50 hover:bg-red-600 disabled:bg-gray-100 dark:disabled:bg-gray-800 disabled:cursor-not-allowed text-gray-600 dark:text-gray-300 hover:text-white text-sm font-medium py-2.5 px-4 rounded-lg transition-colors flex items-center justify-center gap-2`}
                   title="Uninstall"
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                   </svg>
-                  {!app.is_browseable && 'Uninstall'}
+                  {!(app.is_browseable && canOpen) && 'Uninstall'}
                 </button>
               )}
             </>
+          ) : app.is_system && (effectiveState === 'idle' || effectiveState === 'error') ? (
+            /* install-options refuses every kubarr.io/system chart, so an
+               Install button here can only open a wizard that fails to load.
+               The installer owns these releases. */
+            <button disabled className="w-full cursor-not-allowed rounded-lg bg-gray-100 px-4 py-2.5 text-sm text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+              Installed by the Kubarr installer
+            </button>
           ) : canInstall && (effectiveState === 'idle' || effectiveState === 'error') ? (
             <button
               onClick={onInstall}
@@ -488,6 +582,8 @@ interface AppDetailPanelProps {
   updateAvailable: boolean
   currentVersion?: string | null
   newVersion?: string | null
+  autoUpdate?: boolean
+  updateKind?: AppState['available_update_kind']
   isOperationPending: boolean
   onVpnChangeQueued: () => void
 }
@@ -507,16 +603,19 @@ function AppDetailPanel({
   updateAvailable,
   currentVersion,
   newVersion,
+  autoUpdate = true,
+  updateKind = null,
   isOperationPending,
   onVpnChangeQueued
 }: AppDetailPanelProps) {
   const colors = useIconColors(app?.name || '')
-  const { hasPermission } = useAuth()
+  const { hasPermission, canAccessApp } = useAuth()
   const canViewVpn = hasPermission('vpn.view')
   const canManageVpn = hasPermission('vpn.manage')
   const canRestart = hasPermission('apps.restart')
   const canChangeGpu = hasPermission('apps.install')
   const canInstall = hasPermission('apps.install')
+  const canDelete = hasPermission('apps.delete')
   const queryClient = useQueryClient()
   const [selectedProviderId, setSelectedProviderId] = useState<number | null>(null)
   const [killSwitchOverride, setKillSwitchOverride] = useState<boolean | null>(null)
@@ -596,6 +695,13 @@ function AppDetailPanel({
     },
   })
 
+  const autoUpdateMutation = useMutation({
+    mutationFn: ({ appName, enabled }: { appName: string; enabled: boolean }) => appsApi.setAutoUpdate(appName, enabled),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['apps', 'states'] })
+    },
+  })
+
   const isVpnChangePending = isOperationPending || assignVpnMutation.isPending || removeVpnMutation.isPending
 
   const enabledProviders = useMemo(() => vpnProviders?.filter((p: VpnProvider) => p.enabled) || [], [vpnProviders])
@@ -658,11 +764,19 @@ function AppDetailPanel({
                       {categoryLabel}
                     </span>
                   </div>
+                  {isInstalled && !app.is_system && (
+                    <AskAssistantButton
+                      label="Ask about this app"
+                      context={{ kind: 'app', app: app.name }}
+                      draft={`What's the state of ${app.display_name}? Anything I should look at?`}
+                      className="mt-2 text-sm font-medium text-blue-600 dark:text-blue-400 hover:underline rounded"
+                    />
+                  )}
                 </div>
 
                 {/* Action buttons */}
                 <div className="flex flex-col gap-2 flex-shrink-0">
-                  {app.is_browseable && (isInstalled || app.is_system) && !app.is_hidden && (
+                  {app.is_browseable && canAccessApp(app.name) && (isInstalled || app.is_system) && !app.is_hidden && (
                     <button
                       onClick={onOpen}
                       className="bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold py-2 px-4 rounded-xl transition-colors flex items-center gap-1.5"
@@ -686,7 +800,7 @@ function AppDetailPanel({
                       Restart
                     </button>
                   )}
-                  {isInstalled && effectiveState === 'installed' && updateAvailable && (
+                  {canInstall && isInstalled && effectiveState === 'installed' && updateAvailable && (
                     <button
                       onClick={onUpdate}
                       disabled={isOperationPending}
@@ -695,7 +809,7 @@ function AppDetailPanel({
                       Update
                     </button>
                   )}
-                  {!app.is_system && isInstalled && effectiveState === 'installed' && (
+                  {canDelete && !app.is_system && isInstalled && effectiveState === 'installed' && (
                     <button
                       onClick={onDelete}
                       disabled={isOperationPending}
@@ -707,7 +821,12 @@ function AppDetailPanel({
                       Uninstall
                     </button>
                   )}
-                   {canInstall && !isInstalled && (effectiveState === 'idle' || effectiveState === 'error') && (
+                  {app.is_system && !isInstalled && (effectiveState === 'idle' || effectiveState === 'error') && (
+                    <span className="text-sm text-gray-500 dark:text-gray-400">
+                      Installed by the Kubarr installer
+                    </span>
+                  )}
+                   {canInstall && !app.is_system && !isInstalled && (effectiveState === 'idle' || effectiveState === 'error') && (
                     <button
                       onClick={onInstall}
                       className="bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold py-2 px-4 rounded-xl transition-colors flex items-center gap-1.5"
@@ -767,6 +886,35 @@ function AppDetailPanel({
             <p className="text-gray-600 dark:text-gray-400 leading-relaxed">{app.description}</p>
           </div>
 
+          {isInstalled && !app.is_system && (
+            <div className="mt-6 flex items-center justify-between gap-3 rounded-xl border border-gray-200 p-4 dark:border-gray-700">
+              <div>
+                <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Automatic updates</h3>
+                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Update this app overnight; major updates always wait for you.</p>
+                {autoUpdateMutation.isError && (
+                  <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">Could not change automatic updates.</p>
+                )}
+              </div>
+              {(() => {
+                const checked = autoUpdateMutation.isPending ? autoUpdateMutation.variables.enabled : autoUpdate
+                const switchDisabled = !canInstall || autoUpdateMutation.isPending
+                return (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Automatic updates"
+                    aria-checked={checked}
+                    disabled={switchDisabled}
+                    onClick={() => autoUpdateMutation.mutate({ appName: app.name, enabled: !checked })}
+                    className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 ${checked ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600'} ${switchDisabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+                  >
+                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${checked ? 'translate-x-6' : 'translate-x-1'}`} />
+                  </button>
+                )
+              })()}
+            </div>
+          )}
+
           {updateAvailable && (
             <div className="mt-6 rounded-xl border border-emerald-200 bg-emerald-50 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/30">
               <div className="flex items-center justify-between gap-3">
@@ -774,7 +922,11 @@ function AppDetailPanel({
                   <h3 className="text-sm font-semibold text-emerald-900 dark:text-emerald-100">Update available</h3>
                   <p className="mt-1 text-xs text-emerald-700 dark:text-emerald-300">Review the version change before updating.</p>
                 </div>
-                <span className="rounded-full bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white">New</span>
+                {updateKind === 'major' ? (
+                  <span className="rounded-full bg-amber-500 px-2.5 py-1 text-xs font-semibold text-white">Major update — review before updating</span>
+                ) : (
+                  <span className="rounded-full bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white">New</span>
+                )}
               </div>
               <div className="mt-4 grid grid-cols-[1fr_auto_1fr] items-center gap-3">
                 <div className="rounded-lg bg-white p-3 dark:bg-gray-900/80">
@@ -1061,7 +1213,7 @@ function operationErrorMessage(error: unknown): string {
 
 export default function AppsPage() {
   const { catalog, installedApps: installed, appStates, appStatuses: globalAppStatuses, refreshAppStatuses } = useMonitoring()
-  const { hasPermission } = useAuth()
+  const { hasPermission, canAccessApp } = useAuth()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null)
@@ -1088,6 +1240,21 @@ export default function AppsPage() {
       setToast({ message: 'Catalog sync failed', type: 'error' })
     },
   })
+  const [cardView, setCardView] = useState<CardView>(() => {
+    try {
+      return localStorage.getItem('kubarr.apps.cardView') === 'compact' ? 'compact' : 'cards'
+    } catch {
+      return 'cards'
+    }
+  })
+  const changeCardView = (view: CardView) => {
+    setCardView(view)
+    try {
+      localStorage.setItem('kubarr.apps.cardView', view)
+    } catch {
+      // Storage can be unavailable (private mode); the choice then lasts for this visit only.
+    }
+  }
   const [operationStatuses, setOperationStatuses] = useState<Record<string, OperationStatus>>({})
   const [selectedApp, setSelectedApp] = useState<AppConfig | null>(null)
   const [installDialogApp, setInstallDialogApp] = useState<string | null>(null)
@@ -1504,6 +1671,30 @@ export default function AppsPage() {
             </p>
           </div>
           {activeTab === 'catalog' && <div className="flex flex-wrap items-center gap-3">
+            <div role="group" aria-label="Card size" className="flex rounded-xl border border-gray-200 bg-white p-1 shadow-sm dark:border-gray-700 dark:bg-gray-800">
+              {([
+                { view: 'cards', label: 'Cards', path: 'M4 5a1 1 0 011-1h4a1 1 0 011 1v5a1 1 0 01-1 1H5a1 1 0 01-1-1V5zm10 0a1 1 0 011-1h4a1 1 0 011 1v5a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z' },
+                { view: 'compact', label: 'Compact', path: 'M4 6h16M4 10h16M4 14h16M4 18h16' },
+              ] as const).map(option => (
+                <button
+                  key={option.view}
+                  type="button"
+                  onClick={() => changeCardView(option.view)}
+                  aria-pressed={cardView === option.view}
+                  title={`${option.label} view`}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                    cardView === option.view
+                      ? 'bg-blue-600 text-white'
+                      : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700'
+                  }`}
+                >
+                  <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d={option.path} />
+                  </svg>
+                  {option.label}
+                </button>
+              ))}
+            </div>
             <select
               value={filter}
               onChange={(e) => setFilter(e.target.value as FilterType)}
@@ -1629,7 +1820,9 @@ export default function AppsPage() {
                 </div>
 
                 {/* Apps Grid */}
-                <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                <div className={cardView === 'compact'
+                  ? 'grid gap-3 grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4'
+                  : 'grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4'}>
                   {apps.map(app => {
                     const { isInstalled, isHealthy, effectiveState } = getAppState(app)
                     const updateAvailable = appStates[app.name]?.update_available === true
@@ -1654,6 +1847,9 @@ export default function AppsPage() {
                           (deleteMutation.isPending && deleteMutation.variables === app.name) ||
                            (restartMutation.isPending && restartMutation.variables === app.name)}
                         canInstall={hasPermission('apps.install')}
+                        canDelete={hasPermission('apps.delete')}
+                        canOpen={canAccessApp(app.name)}
+                        compact={cardView === 'compact'}
                       />
                     )
                   })}
@@ -1687,6 +1883,8 @@ export default function AppsPage() {
             updateAvailable={updateAvailable}
             currentVersion={selectedAppState?.installed_chart_version}
             newVersion={selectedAppState?.available_chart_version}
+            autoUpdate={selectedAppState?.auto_update}
+            updateKind={selectedAppState?.available_update_kind}
             isOperationPending={operationsLoading || Boolean(activeOperationsByApp[selectedApp.name]) ||
                (installMutation.isPending && installMutation.variables?.app_name === selectedApp.name) ||
               (updateMutation.isPending && updateMutation.variables === selectedApp.name) ||

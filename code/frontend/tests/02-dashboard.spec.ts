@@ -11,9 +11,10 @@ test.describe('Dashboard', () => {
     test('shows overview statistics', async ({ page }) => {
       // Should show app statistics cards
       await expect(page.locator('text=Installed Apps').first()).toBeVisible();
-      await expect(page.locator('div:has-text("Healthy")').first()).toBeVisible();
-      await expect(page.locator('div:has-text("Unhealthy")').first()).toBeVisible();
-      await expect(page.locator('div:has-text("Available")').first()).toBeVisible();
+      const overview = page.locator('a[href="/apps"]').filter({ hasText: /\d+\s*installed/ }).first();
+      await expect(overview).toContainText(/\d+\s*healthy/);
+      await expect(overview).toContainText(/\d+\s*available/);
+      // The unhealthy count is intentionally omitted when every app is healthy.
     });
   });
 
@@ -55,14 +56,14 @@ test.describe('Dashboard', () => {
     });
 
     test('can navigate to resources page via status menu', async ({ page }) => {
-      // Click Status dropdown to open it (click-based, not hover)
-      await page.locator('nav').locator('button:has-text("Status")').click();
+      // Hover Status dropdown to open it
+      await page.locator('nav').locator('button:has-text("Status")').hover();
       await page.locator('a:has-text("Resources")').click();
       await expect(page).toHaveURL('/resources');
     });
 
     test('can navigate to storage page via status menu', async ({ page }) => {
-      await page.locator('nav').locator('button:has-text("Status")').click();
+      await page.locator('nav').locator('button:has-text("Status")').hover();
       // Click the nav link, not the dashboard card
       await page.locator('nav a:has-text("Storage"), [role="menu"] a:has-text("Storage")').first().click();
       await expect(page).toHaveURL('/storage');
@@ -126,11 +127,13 @@ test.describe('Dashboard', () => {
       await expect(page).toHaveURL('/storage');
     });
 
-    test('Network card links to resources page', async ({ page }) => {
-      const networkCard = page.locator('a[href="/resources"]:has-text("Network I/O")');
+    test('Network card links to the networking page', async ({ page }) => {
+      // The tile carries the internet/LAN/in-cluster split, so it leads to the
+      // page that breaks that split down rather than to the resource metrics.
+      const networkCard = page.locator('a[href="/networking"]:has-text("Network I/O")');
       await expect(networkCard).toBeVisible({ timeout: 15000 });
       await networkCard.click();
-      await expect(page).toHaveURL('/resources');
+      await expect(page).toHaveURL('/networking');
     });
   });
 });

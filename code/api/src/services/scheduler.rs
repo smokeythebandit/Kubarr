@@ -8,9 +8,10 @@ use sea_orm::{DatabaseConnection, TransactionTrait};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::interval;
+use tokio_util::sync::CancellationToken;
 
 use super::audit::{clear_old_logs_with, log_on_transaction};
-use super::chart_sync::{ChartSyncService, ChartSyncTask};
+use super::notification::{quiet_hours::QuietHoursFlushTask, NotificationService};
 use crate::models::audit_log::{AuditAction, ResourceType};
 
 const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
@@ -83,8 +84,14 @@ pub trait PeriodicTask: Send + Sync {
     async fn run(&self, db: &DatabaseConnection) -> anyhow::Result<()>;
 }
 
-/// Start all periodic tasks
-pub fn start_scheduler(db: Arc<DatabaseConnection>, chart_sync: Arc<ChartSyncService>) {
+/// Start the leader-only periodic tasks (session cleanup, audit retention,
+/// delivery of notifications held for quiet hours through `notifications`).
+/// Chart sync is not here: each process refreshes its own catalog.
+pub fn start_scheduler(
+    db: Arc<DatabaseConnection>,
+    notifications: NotificationService,
+    cancel: CancellationToken,
+) {
     let days = match std::env::var("KUBARR_AUDIT_RETENTION_DAYS") {
         Ok(value) => parse_audit_retention_days(Some(&value)),
         Err(std::env::VarError::NotPresent) => parse_audit_retention_days(None),
@@ -96,15 +103,18 @@ pub fn start_scheduler(db: Arc<DatabaseConnection>, chart_sync: Arc<ChartSyncSer
     let tasks: Vec<Box<dyn PeriodicTask>> = vec![
         Box::new(SessionCleanupTask),
         Box::new(AuditRetentionTask { days }),
-        Box::new(ChartSyncTask {
-            service: chart_sync,
-        }),
+        Box::new(super::assistant::retention::AssistantRetentionTask),
+        Box::new(QuietHoursFlushTask::new(notifications)),
     ];
 
     for task in tasks {
         let db = db.clone();
+        let cancel = cancel.clone();
         tokio::spawn(async move {
-            run_task(task, db).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = run_task(task, db) => {}
+            }
         });
     }
 
@@ -145,6 +155,45 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 /// Cleans up expired and revoked sessions
 struct SessionCleanupTask;
+
+#[async_trait]
+impl PeriodicTask for SessionCleanupTask {
+    fn name(&self) -> &'static str {
+        "session_cleanup"
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::from_secs(60 * 60) // Every hour
+    }
+
+    async fn run(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
+        let now = Utc::now();
+
+        // Delete expired sessions
+        let expired = Session::delete_many()
+            .filter(session::Column::ExpiresAt.lt(now))
+            .exec(db)
+            .await?;
+
+        // Delete revoked sessions older than 1 day (keep recent ones for audit)
+        let day_ago = now - chrono::Duration::days(1);
+        let revoked = Session::delete_many()
+            .filter(session::Column::IsRevoked.eq(true))
+            .filter(session::Column::CreatedAt.lt(day_ago))
+            .exec(db)
+            .await?;
+
+        if expired.rows_affected > 0 || revoked.rows_affected > 0 {
+            tracing::info!(
+                expired = expired.rows_affected,
+                revoked = revoked.rows_affected,
+                "Cleaned up sessions"
+            );
+        }
+
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -216,19 +265,19 @@ mod tests {
     /// Verify start_scheduler spawns tasks without panicking
     #[tokio::test]
     async fn start_scheduler_spawns_tasks_without_panic() {
-        use crate::services::catalog::AppCatalog;
         use std::sync::Arc;
-        use tokio::sync::RwLock;
 
         let db = crate::application::database::connect_with_url("sqlite::memory:")
             .await
             .expect("in-memory SQLite");
         let db_arc = Arc::new(db);
-        let catalog = Arc::new(RwLock::new(AppCatalog::new()));
-        let chart_sync = Arc::new(crate::services::chart_sync::ChartSyncService::new(catalog));
 
         // Just verify start_scheduler doesn't panic; tasks are spawned in background
-        start_scheduler(db_arc, chart_sync);
+        start_scheduler(
+            db_arc,
+            NotificationService::new(),
+            tokio_util::sync::CancellationToken::new(),
+        );
         // Yield so spawned tasks get a chance to start (but not to tick)
         tokio::task::yield_now().await;
     }
@@ -365,44 +414,5 @@ mod tests {
         // Verify session was deleted
         let remaining = Session::find().all(&db).await.expect("find sessions");
         assert!(remaining.is_empty(), "expired session should be deleted");
-    }
-}
-
-#[async_trait]
-impl PeriodicTask for SessionCleanupTask {
-    fn name(&self) -> &'static str {
-        "session_cleanup"
-    }
-
-    fn interval(&self) -> Duration {
-        Duration::from_secs(60 * 60) // Every hour
-    }
-
-    async fn run(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
-        let now = Utc::now();
-
-        // Delete expired sessions
-        let expired = Session::delete_many()
-            .filter(session::Column::ExpiresAt.lt(now))
-            .exec(db)
-            .await?;
-
-        // Delete revoked sessions older than 1 day (keep recent ones for audit)
-        let day_ago = now - chrono::Duration::days(1);
-        let revoked = Session::delete_many()
-            .filter(session::Column::IsRevoked.eq(true))
-            .filter(session::Column::CreatedAt.lt(day_ago))
-            .exec(db)
-            .await?;
-
-        if expired.rows_affected > 0 || revoked.rows_affected > 0 {
-            tracing::info!(
-                expired = expired.rows_affected,
-                revoked = revoked.rows_affected,
-                "Cleaned up sessions"
-            );
-        }
-
-        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-CHARTS_REV=${KUBARR_ACCEPTANCE_CHARTS_REV:-d4939b38035fe7f5ba9b0e9952cd556d54bd252d}
+CHARTS_REV=${KUBARR_ACCEPTANCE_CHARTS_REV:-4a30cc0d5db3907f3d816ed5fc9a448522118069}
 APP_ROOT=${KUBARR_ACCEPTANCE_APP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 CHARTS_REPO=${KUBARR_ACCEPTANCE_CHARTS_DIR:-"$APP_ROOT/../kubarr-charts"}
 CHARTS_DIR=""
@@ -491,6 +491,8 @@ patch_catalog_source() {
 
 prepare_chart_variant() {
   local variant=$1 version=$2 source="$CHARTS_DIR/media-manager/sonarr"
+  # Resolve file:// dependencies before copying the chart out of its source tree.
+  helm dependency build --skip-refresh "$source" >/dev/null
   cp -a "$source" "$WORK_DIR/chart-$variant"
   sed -i "s/^version:.*/version: $version/" "$WORK_DIR/chart-$variant/Chart.yaml"
   grep -q 'checksum/config:' "$WORK_DIR/chart-$variant/templates/deployment.yaml" ||
@@ -573,8 +575,7 @@ fi
 if [[ $VPN_LAB_ACCEPTANCE == 1 ]]; then
   grep -q 'extraEnv:' "$CHARTS_REPO/media-manager/sonarr/values.yaml" ||
     fail "pinned Sonarr chart lacks vpn.extraEnv"
-  grep -q 'Values.vpn.extraEnv' "$CHARTS_REPO/media-manager/sonarr/templates/deployment.yaml" ||
-    fail "pinned Sonarr deployment does not render vpn.extraEnv"
+  vpn_lab_assert_extra_env "$CHARTS_REPO/media-manager/sonarr"
 fi
 NATIVE_PLATFORM=$(native_docker_platform)
 [[ ! -e "$WORK_DIR" ]] || fail "work directory already exists: $WORK_DIR"
@@ -636,13 +637,10 @@ DEPENDENCY_IMAGES=(
   openresty/openresty:1.27.1.2-alpine
   linuxserver/sonarr:4.0.19
   busybox:1.38.0
+  ghcr.io/onedr0p/exportarr:v2.3.0
 )
 if [[ $VPN_LAB_ACCEPTANCE == 1 ]]; then
   DEPENDENCY_IMAGES+=("$VPN_GLUETUN_IMAGE")
-fi
-if frontend_acceptance_enabled; then
-  # The UI installs chart defaults, while the API scenario explicitly disables the exporter.
-  DEPENDENCY_IMAGES+=(ghcr.io/onedr0p/exportarr:v2.3.0)
 fi
 say "pre-pulling and loading pinned dependency images"
 for image in "${DEPENDENCY_IMAGES[@]}"; do
@@ -740,8 +738,13 @@ else
     unset ADMIN_PASSWORD
   fi
   api POST /api/apps/sync >/dev/null
+  # Use the same version-pinned, explicit storage choices as the installation
+  # wizard. The legacy untyped request cannot prove private-config freshness
+  # for the later guarded update, and must not bypass migration confirmation.
+  install_request=$(api GET /api/apps/catalog/sonarr/install-options |
+    python3 "$APP_ROOT/tests/acceptance/stack-fixture.py" install-request)
   install_response=$(api POST /api/apps/install -H 'Content-Type: application/json' \
-    --data '{"app_name":"sonarr","custom_config":{"exporter.enabled":"false"}}')
+    --data-binary "$install_request")
   install_id=$(jq -er '.id' <<<"$install_response")
 fi
 wait_for 660 "Sonarr install operation" operation_succeeded "$install_id"

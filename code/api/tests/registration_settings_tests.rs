@@ -14,6 +14,21 @@ use kubarr::models::{
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use tower::ServiceExt;
 
+// JWT keys are process-global: two tests each calling init_jwt_keys race,
+// and the loser's session cookie no longer verifies (401). Initialise once.
+static JWT_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+async fn ensure_jwt_keys() {
+    JWT_INIT
+        .get_or_init(|| async {
+            let db = create_test_db_with_seed().await;
+            kubarr::services::init_jwt_keys(&db)
+                .await
+                .expect("Failed to init JWT keys");
+        })
+        .await;
+}
+
 async fn send(
     app: axum::Router,
     method: &str,
@@ -74,7 +89,7 @@ async fn assert_registered_access(app: &impl Fn() -> axum::Router, cookie: &str)
 #[tokio::test]
 async fn registration_approval_invitation_and_permissions() {
     let db = create_test_db_with_seed().await;
-    kubarr::services::init_jwt_keys(&db).await.unwrap();
+    ensure_jwt_keys().await;
     create_test_user_with_role(
         &db,
         "registration_admin",
@@ -289,7 +304,13 @@ async fn registration_approval_invitation_and_permissions() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(audit["logs"].as_array().unwrap().iter().any(|log| {
-        log["username"] == "invited_user" && log["resource_id"] == invite["id"].to_string()
+        // resource_id is stored as a string, invite["id"] is a JSON number, so
+        // the comparison has to convert. Clippy's cmp_owned suggestion here
+        // removes the conversion and makes the condition always false.
+        #[allow(clippy::cmp_owned)]
+        {
+            log["username"] == "invited_user" && log["resource_id"] == invite["id"].to_string()
+        }
     }));
 
     let (status, response, _) = send(
@@ -396,4 +417,129 @@ async fn registration_approval_invitation_and_permissions() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("storage.download")));
+}
+
+#[tokio::test]
+async fn invite_role_is_granted_on_registration() {
+    let db = create_test_db_with_seed().await;
+    ensure_jwt_keys().await;
+    // Generated per run so no credential literal lives in the test.
+    let admin_password = uuid::Uuid::new_v4().to_string();
+    create_test_user_with_role(
+        &db,
+        "role_admin",
+        "roleadmin@example.test",
+        &admin_password,
+        "admin",
+    )
+    .await;
+    let state = build_test_app_state_with_db(db.clone()).await;
+    let app = || create_router(state.clone());
+    let (_, _, admin) = send(
+        app(),
+        "POST",
+        "/auth/login",
+        None,
+        serde_json::json!({"username":"role_admin", "password": admin_password}),
+    )
+    .await;
+    let admin = admin.unwrap();
+    let viewer = Role::find()
+        .filter(role::Column::Name.eq("viewer"))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Unknown roles are rejected up front instead of producing a dead invite.
+    let (status, _, _) = send(
+        app(),
+        "POST",
+        "/api/users/invites",
+        Some(&admin),
+        serde_json::json!({"role_id": 999_999}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, invite, _) = send(
+        app(),
+        "POST",
+        "/api/users/invites",
+        Some(&admin),
+        serde_json::json!({"role_id": viewer.id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(invite["role_id"], viewer.id);
+    assert_eq!(invite["role_name"], "viewer");
+
+    let (_, listed, _) = send(
+        app(),
+        "GET",
+        "/api/users/invites",
+        Some(&admin),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(listed[0]["role_name"], "viewer");
+
+    let (status, _, _) = send(
+        app(),
+        "POST",
+        "/auth/register",
+        None,
+        serde_json::json!({"username":"role_invitee", "email":"role_invitee@example.test",
+            "password":"test-only-password", "invite_code": invite["code"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, cookie) = send(
+        app(),
+        "POST",
+        "/auth/login",
+        None,
+        serde_json::json!({"username":"role_invitee", "password":"test-only-password"}),
+    )
+    .await;
+    let (_, me, _) = send(
+        app(),
+        "GET",
+        "/api/users/me",
+        cookie.as_deref(),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(me["roles"][0]["name"], "viewer");
+    assert!(!me["permissions"].as_array().unwrap().is_empty());
+
+    // A role deleted after the invite was created is skipped, not fatal.
+    let temp = role::ActiveModel {
+        name: Set("temporary".to_string()),
+        description: Set(None),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let (_, invite, _) = send(
+        app(),
+        "POST",
+        "/api/users/invites",
+        Some(&admin),
+        serde_json::json!({"role_id": temp.id}),
+    )
+    .await;
+    Role::delete_by_id(temp.id).exec(&db).await.unwrap();
+    let (status, body, _) = send(
+        app(),
+        "POST",
+        "/auth/register",
+        None,
+        serde_json::json!({"username":"orphan_invitee", "email":"orphan@example.test",
+            "password":"test-only-password", "invite_code": invite["code"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

@@ -52,6 +52,7 @@ async fn database(app_name: &str) -> DatabaseConnection {
         healthy: Set(false),
         available_chart_version: Set(Some(VERSION.into())),
         update_available: Set(false),
+        auto_update: Set(true),
         updated_at: Set(Utc::now()),
         ..Default::default()
     }
@@ -105,6 +106,17 @@ fn kube_client_with_owner(
                     ("DELETE", named_secret_path.as_str(), 404),
                 ]
             };
+            if request.method() == "PATCH" && request.uri().path() == ns_path {
+                // Pod Security labelling is asserted by its own test; it is
+                // not part of the scripted request sequence.
+                let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}});
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .body(Body::from(serde_json::to_vec(&ns).unwrap()))
+                        .unwrap(),
+                );
+            }
             let index = recorded.lock().unwrap().len();
             let (method, path, status) = steps.get(index).expect("unexpected kube request");
             assert_eq!(request.method(), *method);
@@ -151,13 +163,24 @@ fn ready_postgresql_client() -> K8sClient {
             "/api/v1/namespaces/kubarr-database" => {
                 json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kubarr-database"}})
             }
-            "/apis/apps/v1/namespaces/kubarr-database/statefulsets/kubarr-db" => json!({
-                "apiVersion": "apps/v1",
-                "kind": "StatefulSet",
-                "metadata": {"name": "kubarr-db", "namespace": "kubarr-database"},
-                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "kubarr-db"}}, "serviceName": "kubarr-db"},
-                "status": {"readyReplicas": 1}
-            }),
+            // CloudNativePG runs the database as bare instance Pods.
+            "/api/v1/namespaces/kubarr-database/pods" => {
+                assert_eq!(
+                    request.uri().query(),
+                    Some("&labelSelector=cnpg.io%2Fcluster%3Dkubarr-db%2Ccnpg.io%2FpodRole%3Dinstance")
+                );
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "PodList",
+                    "metadata": {},
+                    "items": [{
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {"name": "kubarr-db-1", "namespace": "kubarr-database"},
+                        "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+                    }]
+                })
+            }
             path => panic!("unexpected kube request: {path}"),
         };
         Ok::<_, std::convert::Infallible>(
@@ -335,9 +358,16 @@ async fn deploy_app_composes_helm4_flags_and_release_workload_namespaces() {
                             &["-n", release_namespace, "--create-namespace"]
                         );
                         assert!(args.windows(2).any(|pair| pair == ["--version", VERSION]));
-                        assert_eq!(args.contains(&"--reuse-values"), reuse_values);
+                        assert_eq!(args.contains(&"--reset-then-reuse-values"), reuse_values);
+                        // The plain form must never appear: it skips the new
+                        // chart's defaults and breaks the first upgrade after a
+                        // chart adds a values key.
+                        assert!(!args.contains(&"--reuse-values"));
                         assert_eq!(args.contains(&"--wait=legacy"), wait);
-                        assert_eq!(args.contains(&"--rollback-on-failure"), wait);
+                        assert_eq!(
+                            args.contains(&"--rollback-on-failure"),
+                            wait && !reuse_values
+                        );
                         assert_eq!(args.contains(&"--timeout"), wait);
                         if wait {
                             assert!(args.windows(2).any(|pair| pair == ["--timeout", "10m"]));
@@ -593,7 +623,7 @@ async fn deploy_app_assigned_vpn_explicitly_resets_disabled_port_forwarding() {
 
     DeploymentManager::with_db(&k8s, &catalog, &db)
         .deploy_app_with_command(&request, None, |args| {
-            assert!(args.contains(&"--reuse-values"));
+            assert!(args.contains(&"--reset-then-reuse-values"));
             assert!(args
                 .windows(2)
                 .any(|pair| pair == ["--set", "vpn.portForwarding.enabled=false"]));
@@ -632,6 +662,77 @@ async fn deploy_app_namespace_failure_prevents_helm_execution() {
 }
 
 #[tokio::test]
+async fn pod_security_patch_failure_only_blocks_deploys_with_vpn() {
+    for with_vpn in [false, true] {
+        let app_name = "regression-psa-denied";
+        let db = database(app_name).await;
+        if with_vpn {
+            let provider = vpn::create_vpn_provider(&db, vpn::CreateVpnProviderRequest {
+                name: "Regression VPN".into(),
+                vpn_type: vpn_provider::VpnType::WireGuard,
+                service_provider: Some("custom".into()),
+                credentials: json!({"private_key": PRIVATE_KEY, "preshared_key": PRESHARED_KEY, "addresses": ["10.2.0.2/32"]}),
+                enabled: true,
+                kill_switch: true,
+                firewall_outbound_subnets: SUBNETS.into(),
+            }).await.unwrap();
+            vpn::assign_vpn_to_app(
+                &db,
+                app_name,
+                vpn::AssignVpnRequest {
+                    vpn_provider_id: provider.id,
+                    kill_switch_override: None,
+                    port_forwarding: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let service = service_fn(move |request: Request<Body>| async move {
+            let (status, body) = match request.method().as_str() {
+                "GET" => (
+                    200,
+                    json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": app_name}}),
+                ),
+                "PATCH" => (
+                    403,
+                    json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "code": 403, "reason": "Forbidden", "message": "injected psa denial"}),
+                ),
+                _ => (
+                    404,
+                    json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "code": 404, "reason": "NotFound", "message": "not found"}),
+                ),
+            };
+            Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .status(status)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+        });
+        let k8s = K8sClient::from_client(Client::new(service, "default"));
+        let catalog = catalog(app_name, false);
+        let request: DeploymentRequest =
+            serde_json::from_value(json!({"app_name": app_name})).unwrap();
+        let mut helm_calls = 0;
+        let result = DeploymentManager::with_db(&k8s, &catalog, &db)
+            .deploy_app_with_command(&request, None, |_| {
+                helm_calls += 1;
+                Ok("deployed".into())
+            })
+            .await;
+        if with_vpn {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("injected psa denial"), "{error}");
+            assert_eq!(helm_calls, 0, "Helm must not run without privileged");
+        } else {
+            result.unwrap();
+            assert_eq!(helm_calls, 1, "label cleanup failure must not block");
+        }
+    }
+}
+
+#[tokio::test]
 async fn deploy_app_successfully_deletes_unassigned_managed_vpn_secret_after_helm() {
     let app_name = "regression-vpn-cleanup";
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -647,6 +748,10 @@ async fn deploy_app_successfully_deletes_unassigned_managed_vpn_secret_after_hel
                 .push((method.clone(), path.clone()));
             let response = match (method.as_str(), path.as_str()) {
                 ("GET", "/api/v1/namespaces/regression-vpn-cleanup") => json!({
+                    "apiVersion": "v1", "kind": "Namespace",
+                    "metadata": {"name": "regression-vpn-cleanup"}
+                }),
+                ("PATCH", "/api/v1/namespaces/regression-vpn-cleanup") => json!({
                     "apiVersion": "v1", "kind": "Namespace",
                     "metadata": {"name": "regression-vpn-cleanup"}
                 }),
@@ -676,14 +781,14 @@ async fn deploy_app_successfully_deletes_unassigned_managed_vpn_secret_after_hel
     DeploymentManager::with_db(&k8s, &catalog, &db)
         .deploy_app_with_command(&request, None, |_| {
             *called.lock().unwrap() = true;
-            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(requests.lock().unwrap().len(), 2);
             Ok("deployed".into())
         })
         .await
         .unwrap();
 
     assert!(*helm_called.lock().unwrap());
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -729,6 +834,10 @@ async fn deploy_app_vpn_secret_cleanup_forbidden_fails_after_successful_helm() {
                     200,
                     json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": app_name}}),
                 ),
+                ("PATCH", "/api/v1/namespaces/regression-vpn-cleanup-denied") => (
+                    200,
+                    json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": app_name}}),
+                ),
                 (
                     "DELETE",
                     "/api/v1/namespaces/regression-vpn-cleanup-denied/secrets/vpn-regression-vpn-cleanup-denied",
@@ -762,7 +871,7 @@ async fn deploy_app_vpn_secret_cleanup_forbidden_fails_after_successful_helm() {
         .to_string();
 
     assert_eq!(helm_calls, 1);
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 3);
     assert!(error.contains("VPN sidecar was removed"), "{error}");
     assert!(error.contains("failed to delete managed Secret"), "{error}");
     assert!(error.contains("injected cleanup denial"), "{error}");
@@ -934,6 +1043,10 @@ async fn deploy_app_vpn_secret_create_failure_prevents_helm_execution() {
                     200,
                     json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": app_name}}),
                 ),
+                ("PATCH", "/api/v1/namespaces/regression-secret-denied") => (
+                    200,
+                    json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": app_name}}),
+                ),
                 (
                     "DELETE",
                     "/api/v1/namespaces/regression-secret-denied/secrets/vpn-regression-secret-denied",
@@ -966,7 +1079,7 @@ async fn deploy_app_vpn_secret_create_failure_prevents_helm_execution() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("injected secret denial"), "{error}");
-    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -1065,7 +1178,7 @@ async fn deploy_app_without_database_explicitly_disables_reused_vpn_values() {
     .unwrap();
     DeploymentManager::new(&k8s, &catalog)
         .deploy_app_with_command(&request, None, |args| {
-            assert!(args.contains(&"--reuse-values"));
+            assert!(args.contains(&"--reset-then-reuse-values"));
             assert!(args
                 .windows(2)
                 .any(|pair| pair == ["--set", "vpn.enabled=false"]));
@@ -1085,6 +1198,7 @@ async fn deploy_app_without_database_explicitly_disables_reused_vpn_values() {
 
 #[tokio::test]
 async fn gpu_disable_clears_reused_values_and_omission_preserves_them() {
+    crate::services::gpu::test_charts::set_gpu_chart("plex");
     let app_name = "plex";
     let catalog = catalog(app_name, false);
     for (gpu, expected) in [(None, false), (Some(None), true)] {
@@ -1098,7 +1212,7 @@ async fn gpu_disable_clears_reused_values_and_omission_preserves_them() {
         };
         DeploymentManager::new(&k8s, &catalog)
             .deploy_app_with_command(&request, None, |args| {
-                assert!(args.contains(&"--reuse-values"));
+                assert!(args.contains(&"--reset-then-reuse-values"));
                 for value in [
                     "gpu.enabled=false",
                     "gpu.provider=intel",
@@ -1122,6 +1236,7 @@ async fn gpu_disable_clears_reused_values_and_omission_preserves_them() {
 
 #[tokio::test]
 async fn gpu_install_validates_node_then_sets_chart_provider_and_hostname_label() {
+    crate::services::gpu::test_charts::set_gpu_chart("plex");
     let service = service_fn(|request: Request<Body>| async move {
         let body = match request.uri().path() {
             "/api/v1/nodes/gpu-node" => json!({
@@ -1168,6 +1283,7 @@ async fn gpu_install_validates_node_then_sets_chart_provider_and_hostname_label(
 
 #[tokio::test]
 async fn gpu_deploy_rejects_unadvertised_resource_before_helm_or_namespace_changes() {
+    crate::services::gpu::test_charts::set_gpu_chart("plex");
     let service = service_fn(|request: Request<Body>| async move {
         assert_eq!(request.uri().path(), "/api/v1/nodes/gpu-node");
         let node = json!({
@@ -1299,4 +1415,346 @@ fn custom_config_allows_values_without_injected_vpn_assignments() {
         ("environment.NOTE".into(), "vpn.enabled=false".into()),
     ]);
     validate_custom_config(&custom_config).unwrap();
+}
+
+#[test]
+fn custom_config_cannot_set_a_managed_link() {
+    // Pointing a chart at an attacker's Secret would hand it the shared key,
+    // so every managed root is refused however the assignment is smuggled in.
+    for link in crate::services::managed_key::ALL {
+        let root = link.helm_root;
+        for (key, value) in [
+            (format!("{root}.secretName"), "attacker".to_string()),
+            (root.to_string(), "{}".to_string()),
+            (format!("image.tag,{root}.secretName"), "x".to_string()),
+            (
+                "image.tag".to_string(),
+                format!("x,{root}.secretName=attacker"),
+            ),
+        ] {
+            let error = validate_custom_config(&HashMap::from([(key.clone(), value.clone())]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(link.refusal), "{key}={value}: {error}");
+            assert!(
+                !error.contains("attacker"),
+                "error must not disclose value: {error}"
+            );
+        }
+        validate_custom_config(&HashMap::from([(
+            format!("{root}Note"),
+            "unrelated".into(),
+        )]))
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn managed_key_secrets_precede_helm_and_keys_stay_out_of_args() {
+    for app_name in [
+        "sonarr", "jellyfin", "sabnzbd", "lidarr", "prowlarr", "bazarr",
+    ] {
+        let links: Vec<_> = crate::services::managed_key::ALL
+            .iter()
+            .filter(|link| link.applies_to(app_name))
+            .collect();
+        assert!(!links.is_empty(), "{app_name} takes part in no link");
+        let db = database(app_name).await;
+        db.execute(
+            &Schema::new(DbBackend::Sqlite)
+                .create_table_from_entity(crate::models::system_setting::Entity),
+        )
+        .await
+        .unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let recorded = requests.clone();
+        let ns = app_name.to_owned();
+        let service = service_fn(move |request: Request<Body>| {
+            let recorded = recorded.clone();
+            let ns = ns.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (status, response) = if path == format!("/api/v1/namespaces/{ns}") {
+                    (
+                        200,
+                        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns}}),
+                    )
+                } else if method == "PATCH" {
+                    (200, body)
+                } else {
+                    (
+                        404,
+                        json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                        "code": 404, "reason": "NotFound", "message": "not found"}),
+                    )
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let k8s = K8sClient::from_client(Client::new(service, "default"));
+        let catalog = catalog(app_name, false);
+        let request: DeploymentRequest =
+            serde_json::from_value(json!({"app_name": app_name, "wait": false})).unwrap();
+        let mut patched_before_helm = true;
+        let mut key_in_args = String::new();
+        DeploymentManager::with_db(&k8s, &catalog, &db)
+            .deploy_app_with_command(&request, None, |args| {
+                for link in &links {
+                    let patched = requests.lock().unwrap().iter().any(|(method, path, _)| {
+                        method == "PATCH"
+                            && path
+                                == &format!(
+                                    "/api/v1/namespaces/{app_name}/secrets/{}",
+                                    link.secret_name
+                                )
+                    });
+                    patched_before_helm &= patched;
+                    assert!(args
+                        .windows(2)
+                        .any(|pair| pair
+                            == ["--set", link.helm_values(Some(link.secret_name)).as_str()]));
+                }
+                key_in_args = args.join(" ");
+                Ok("deployed".into())
+            })
+            .await
+            .unwrap();
+        assert!(
+            patched_before_helm,
+            "{app_name}: every Secret must exist before Helm runs"
+        );
+
+        let patches: Vec<Value> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, path, _)| method == "PATCH" && path.contains("/secrets/"))
+            .map(|(_, _, body)| body.clone())
+            .collect();
+        assert_eq!(patches.len(), links.len(), "{app_name}");
+        for link in &links {
+            let key = link.api_key(&db).await.unwrap();
+            assert!(
+                !key_in_args.contains(&key),
+                "{app_name}: {} leaked into Helm args",
+                link.setting_key
+            );
+            let patch = patches
+                .iter()
+                .find(|patch| patch["metadata"]["name"] == link.secret_name)
+                .unwrap_or_else(|| panic!("{app_name}: no Secret for {}", link.setting_key));
+            assert_eq!(patch["stringData"]["api-key"], key.as_str());
+            // A second app reuses the same key rather than minting a new one.
+            assert_eq!(link.api_key(&db).await.unwrap(), key);
+        }
+        // Two links on one app must not be handed the same key.
+        if links.len() > 1 {
+            let keys: Vec<_> = patches
+                .iter()
+                .map(|patch| patch["stringData"]["api-key"].clone())
+                .collect();
+            assert_ne!(keys[0], keys[1], "{app_name}: links share a key");
+        }
+    }
+}
+
+#[tokio::test]
+async fn apps_outside_every_managed_link_get_no_secret_or_value() {
+    let app_name = "plex";
+    let db = database(app_name).await;
+    let (k8s, bodies) = kube_client(app_name, app_name, false);
+    let catalog = catalog(app_name, false);
+    let request: DeploymentRequest =
+        serde_json::from_value(json!({"app_name": app_name, "wait": false})).unwrap();
+    DeploymentManager::with_db(&k8s, &catalog, &db)
+        .deploy_app_with_command(&request, None, |args| {
+            for link in crate::services::managed_key::ALL {
+                assert!(!args.iter().any(|arg| arg.contains(link.helm_root)));
+            }
+            Ok("deployed".into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        2,
+        "no Secret request for Plex"
+    );
+}
+
+#[tokio::test]
+async fn app_namespace_pod_security_follows_vpn_and_precedes_helm() {
+    // (app, is_system, vpn assigned, expected namespace PATCH labels)
+    let privileged = json!("privileged");
+    let cases = [
+        ("qbittorrent", false, true, Some(privileged)),
+        ("qbittorrent", false, false, Some(Value::Null)),
+        ("qbittorrent", true, false, None),
+    ];
+    for (app_name, is_system, with_vpn, expected) in cases {
+        let db = database(app_name).await;
+        if with_vpn {
+            let provider = vpn::create_vpn_provider(&db, vpn::CreateVpnProviderRequest {
+                name: "Regression VPN".into(),
+                vpn_type: vpn_provider::VpnType::WireGuard,
+                service_provider: Some("custom".into()),
+                credentials: json!({"private_key": PRIVATE_KEY, "preshared_key": PRESHARED_KEY, "addresses": ["10.2.0.2/32"]}),
+                enabled: true,
+                kill_switch: true,
+                firewall_outbound_subnets: SUBNETS.into(),
+            }).await.unwrap();
+            vpn::assign_vpn_to_app(
+                &db,
+                app_name,
+                vpn::AssignVpnRequest {
+                    vpn_provider_id: provider.id,
+                    kill_switch_override: None,
+                    port_forwarding: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let requests = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let recorded = requests.clone();
+        let service = service_fn(move |request: Request<Body>| {
+            let recorded = recorded.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (status, response) = if path == "/api/v1/namespaces/qbittorrent" {
+                    (
+                        200,
+                        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "qbittorrent"}}),
+                    )
+                } else if method == "POST" || method == "PATCH" {
+                    (201, body)
+                } else {
+                    (
+                        404,
+                        json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                        "code": 404, "reason": "NotFound", "message": "not found"}),
+                    )
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let k8s = K8sClient::from_client(Client::new(service, "default"));
+        let catalog = catalog(app_name, is_system);
+        let request: DeploymentRequest =
+            serde_json::from_value(json!({"app_name": app_name, "wait": false})).unwrap();
+        let mut before_helm = Vec::new();
+        DeploymentManager::with_db(&k8s, &catalog, &db)
+            .deploy_app_with_command(&request, None, |_| {
+                before_helm = requests.lock().unwrap().clone();
+                Ok("deployed".into())
+            })
+            .await
+            .unwrap();
+        let ns_patches: Vec<&Value> = before_helm
+            .iter()
+            .filter(|(method, path, _)| {
+                method == "PATCH" && path == "/api/v1/namespaces/qbittorrent"
+            })
+            .map(|(_, _, body)| body)
+            .collect();
+        match expected {
+            Some(level) => {
+                let labels: serde_json::Map<String, Value> = ["enforce", "audit", "warn"]
+                    .map(|mode| (format!("pod-security.kubernetes.io/{mode}"), level.clone()))
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    ns_patches,
+                    [&json!({"metadata": {"labels": labels}})],
+                    "vpn={with_vpn}: one namespace PATCH before Helm"
+                );
+            }
+            None => assert!(ns_patches.is_empty(), "system app must not be patched"),
+        }
+    }
+}
+
+#[test]
+fn test_update_args_have_no_rollback_on_failure() {
+    let update = helm_wait_args(true);
+    assert!(update.contains(&"--wait=legacy"));
+    assert!(!update.contains(&"--rollback-on-failure"));
+    assert!(update.windows(2).any(|pair| pair == ["--timeout", "10m"]));
+    let install = helm_wait_args(false);
+    assert_eq!(
+        install,
+        ["--wait=legacy", "--rollback-on-failure", "--timeout", "10m"]
+    );
+}
+
+#[test]
+fn test_previous_deployed_revision() {
+    let history = br#"[
+        {"revision":1,"status":"superseded","chart":"x-1"},
+        {"revision":2,"status":"failed"},
+        {"revision":3,"status":"superseded"},
+        {"revision":4,"status":"superseded"},
+        {"revision":5,"status":"failed"}]"#;
+    let revisions = parse_history(history).unwrap();
+    assert_eq!(revisions.len(), 5);
+    assert_eq!(previous_deployed(&revisions), Some(4));
+    assert_eq!(previous_deployed(&revisions[..1]), None);
+    let pending = [
+        (3, "superseded".to_string()),
+        (4, "pending-upgrade".to_string()),
+        (5, "pending-rollback".to_string()),
+        (6, "failed".to_string()),
+    ];
+    assert_eq!(previous_deployed(&pending), Some(3));
+    assert_eq!(previous_deployed(&[]), None);
+    assert!(parse_history(b"nope").is_err());
+}
+
+#[test]
+fn test_rollback_args() {
+    assert_eq!(
+        rollback_args("plex", "4", "plex-ns"),
+        [
+            "rollback",
+            "plex",
+            "4",
+            "-n",
+            "plex-ns",
+            "--wait",
+            "--timeout",
+            "10m"
+        ]
+    );
 }

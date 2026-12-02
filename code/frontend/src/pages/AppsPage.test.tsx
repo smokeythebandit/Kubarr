@@ -23,11 +23,14 @@ const mocks = vi.hoisted(() => ({
   assignVpn: vi.fn(),
   removeVpn: vi.fn(),
   refreshAppStatuses: vi.fn(),
+  setAutoUpdate: vi.fn(),
+  sonarrState: {} as Partial<AppState>,
   canRestart: true,
   canInstall: true,
   canDelete: false,
   showPlex: false,
   showDevelopment: false,
+  showSystemExporter: false,
   plexInstalled: false,
   canViewVpn: false,
   canManageVpn: false,
@@ -47,6 +50,7 @@ vi.mock('../api/apps', () => ({
     getInstallOptions: (...args: unknown[]) => mocks.getInstallOptions(...args),
     update: (...args: unknown[]) => mocks.update(...args),
     getGpus: (...args: unknown[]) => mocks.getGpus(...args),
+    setAutoUpdate: (...args: unknown[]) => mocks.setAutoUpdate(...args),
     delete: vi.fn(),
     logAccess: vi.fn().mockResolvedValue(undefined),
   },
@@ -78,6 +82,7 @@ vi.mock('../components/vpn/VpnProviderForm', () => ({
 
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({
+    canAccessApp: () => true,
     hasPermission: (permission: string) => {
       if (permission === 'apps.restart') return mocks.canRestart
       if (permission === 'apps.install') return mocks.canInstall
@@ -121,6 +126,8 @@ const appState: AppState = {
   installed_chart_version: '1.0.0',
   available_chart_version: '1.0.0',
   update_available: false,
+  auto_update: true,
+  available_update_kind: null,
   last_operation_id: null,
   last_checked_at: null,
   updated_at: new Date().toISOString(),
@@ -145,9 +152,10 @@ const queuedRestart: AppOperation = {
 vi.mock('../contexts/MonitoringContext', () => ({
   useMonitoring: () => ({
     catalog: [app, ...(mocks.showPlex ? [{ ...app, name: 'plex', display_name: 'Plex' }] : []),
-      ...(mocks.showDevelopment ? [{ ...app, name: 'redmine', display_name: 'Redmine', category: 'development' }] : [])],
+      ...(mocks.showDevelopment ? [{ ...app, name: 'redmine', display_name: 'Redmine', category: 'development' }] : []),
+      ...(mocks.showSystemExporter ? [{ ...app, name: 'node-exporter', display_name: 'Node Exporter', category: 'monitoring', is_system: true, is_browseable: false }] : [])],
     installedApps: mocks.plexInstalled ? ['sonarr', 'plex'] : ['sonarr'],
-    appStates: mocks.plexInstalled ? { sonarr: appState, plex: { ...appState, app_name: 'plex' } } : { sonarr: appState },
+    appStates: mocks.plexInstalled ? { sonarr: { ...appState, ...mocks.sonarrState }, plex: { ...appState, app_name: 'plex' } } : { sonarr: { ...appState, ...mocks.sonarrState } },
     appStatuses: { sonarr: { healthy: true, loading: false, pods: [] } },
     refreshAppStatuses: mocks.refreshAppStatuses,
   }),
@@ -183,6 +191,30 @@ describe('AppsPage development category', () => {
       expect(screen.getByText('Redmine')).toBeInTheDocument()
     } finally {
       mocks.showDevelopment = false
+    }
+  })
+})
+
+describe('AppsPage system apps', () => {
+  beforeEach(() => {
+    mocks.getOperations.mockResolvedValue([])
+  })
+
+  it('never offers an install the API refuses for a system app', async () => {
+    // install-options rejects every kubarr.io/system chart, so the wizard this
+    // button opens can only ever report that it could not load them. The
+    // installer owns these releases; the card has to say so instead.
+    mocks.showSystemExporter = true
+    try {
+      renderPage()
+      const card = (await screen.findByText('Node Exporter')).closest('div.group') as HTMLElement
+      expect(card).not.toBeNull()
+      expect(within(card).queryByRole('button', { name: 'Install' })).not.toBeInTheDocument()
+      expect(within(card).queryByRole('button', { name: 'Retry Install' })).not.toBeInTheDocument()
+      const note = within(card).getByRole('button', { name: 'Installed by the Kubarr installer' })
+      expect(note).toBeDisabled()
+    } finally {
+      mocks.showSystemExporter = false
     }
   })
 })
@@ -606,5 +638,79 @@ describe('AppsPage VPN assignment', () => {
     mocks.getForwardedPort.mockResolvedValue({ port: 0 })
     await queryClient.invalidateQueries({ queryKey: ['vpn-forwarded-port', 'sonarr'] })
     expect(await screen.findByText('Port forwarding: negotiating...')).toBeVisible()
+  })
+})
+
+
+describe('AppsPage compact view', () => {
+  beforeEach(() => {
+    mocks.showPlex = true
+    mocks.plexInstalled = false
+    mocks.canInstall = true
+    mocks.getOperations.mockResolvedValue([])
+    localStorage.clear()
+  })
+
+  it('switches to compact cards, keeps Open and Install on the card, and remembers the choice', async () => {
+    const { unmount } = renderPage()
+    await screen.findByRole('heading', { name: 'Sonarr', level: 3 })
+    expect(screen.getByRole('button', { name: 'Cards' })).toHaveAttribute('aria-pressed', 'true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compact' }))
+    expect(screen.getByRole('button', { name: 'Compact' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Open Sonarr' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Install Plex' }))
+    expect(await screen.findByRole('dialog', { name: 'Install plex' })).toBeInTheDocument()
+
+    unmount()
+    renderPage()
+    await screen.findByRole('heading', { name: 'Sonarr', level: 3 })
+    expect(screen.getByRole('button', { name: 'Compact' })).toHaveAttribute('aria-pressed', 'true')
+  })
+})
+
+describe('AppsPage automatic updates', () => {
+  beforeEach(() => {
+    mocks.showPlex = false
+    mocks.plexInstalled = false
+    mocks.canInstall = true
+    mocks.sonarrState = {}
+    mocks.setAutoUpdate.mockReset().mockResolvedValue({ ...appState, auto_update: false })
+    mocks.getOperations.mockResolvedValue([])
+    localStorage.clear()
+  })
+
+  async function openSonarr() {
+    renderPage()
+    fireEvent.click(await screen.findByRole('heading', { name: 'Sonarr', level: 3 }))
+    return screen.getByRole('region', { name: 'Sonarr details' })
+  }
+
+  it('toggles automatic updates for the app', async () => {
+    const panel = await openSonarr()
+    const toggle = within(panel).getByRole('switch', { name: 'Automatic updates' })
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(toggle)
+    await waitFor(() => expect(mocks.setAutoUpdate).toHaveBeenCalledWith('sonarr', false))
+  })
+
+  it('does not let a viewer without install permission change it', async () => {
+    mocks.canInstall = false
+    const panel = await openSonarr()
+    expect(within(panel).getByRole('switch', { name: 'Automatic updates' })).toBeDisabled()
+  })
+
+  it('flags a major update for review', async () => {
+    mocks.sonarrState = { update_available: true, available_chart_version: '2.0.0', available_update_kind: 'major' }
+    const panel = await openSonarr()
+    expect(within(panel).getByText('Major update — review before updating')).toBeVisible()
+  })
+
+  it('does not flag a minor update as major', async () => {
+    mocks.sonarrState = { update_available: true, available_chart_version: '1.1.0', available_update_kind: 'minor' }
+    const panel = await openSonarr()
+    expect(within(panel).queryByText('Major update — review before updating')).not.toBeInTheDocument()
   })
 })

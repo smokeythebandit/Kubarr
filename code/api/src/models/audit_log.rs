@@ -25,8 +25,11 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
-// Audit action types
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Audit action types.
+///
+/// Every variant is also a candidate notification event type (see
+/// [`AuditAction::notifiable`]); the derived `EnumIter` keeps that list exhaustive.
+#[derive(Debug, Clone, Serialize, Deserialize, EnumIter)]
 pub enum AuditAction {
     // Authentication
     Login,
@@ -62,6 +65,13 @@ pub enum AuditAction {
     AppRestarted,
     AppConfigured,
     AppAccessed,
+    AppUpdated,
+    AppUpdateFailed,
+    AppUpdateRollbackFailed,
+    /// A requested rollback finished and the app is healthy.
+    AppRolledBack,
+    /// A requested rollback failed or left the app unhealthy.
+    AppRollbackFailed,
 
     // VPN management
     VpnProviderCreated,
@@ -75,9 +85,101 @@ pub enum AuditAction {
     InviteCreated,
     InviteUsed,
     InviteDeleted,
+    /// The assistant's spend this month passed 80 % of its budget.
+    AssistantBudgetWarning,
+    /// The assistant ran a read tool for a user (not notifiable).
+    AssistantToolCall,
+    /// The assistant proposed an action (not notifiable).
+    AssistantActionProposed,
+    /// The person clicked Run on a proposed action (not notifiable).
+    AssistantActionConfirmed,
+    /// The person cancelled a proposed action (not notifiable).
+    AssistantActionCancelled,
+
+    // Notification destinations
+    NotificationVerificationSent,
+    NotificationDestinationVerified,
 
     // API access
     ApiAccess,
+}
+
+impl AuditAction {
+    /// Every variant, in declaration order.
+    pub fn all() -> impl Iterator<Item = AuditAction> {
+        <AuditAction as sea_orm::Iterable>::iter()
+    }
+
+    /// Whether this action makes sense as a user-facing notification event.
+    ///
+    /// Excluded (pure noise or circular):
+    /// - `api_access`, `token_refresh`, `app_accessed`: emitted on routine traffic,
+    ///   would flood every channel.
+    /// - `notification_verification_sent`, `notification_destination_verified`: the
+    ///   user is in the middle of configuring that very destination.
+    /// - `assistant_tool_call`: one per tool the assistant runs; audit only.
+    ///
+    /// The match is exhaustive on purpose: a new variant does not compile until it
+    /// is classified here.
+    pub fn is_notifiable(&self) -> bool {
+        match self {
+            AuditAction::ApiAccess
+            | AuditAction::TokenRefresh
+            | AuditAction::AppAccessed
+            | AuditAction::NotificationVerificationSent
+            | AuditAction::NotificationDestinationVerified
+            | AuditAction::AssistantToolCall
+            | AuditAction::AssistantActionProposed
+            | AuditAction::AssistantActionConfirmed
+            | AuditAction::AssistantActionCancelled
+            // The person asked for it and is watching the card.
+            | AuditAction::AppRolledBack => false,
+            AuditAction::Login
+            | AuditAction::LoginFailed
+            | AuditAction::Logout
+            | AuditAction::TwoFactorEnabled
+            | AuditAction::TwoFactorDisabled
+            | AuditAction::TwoFactorVerified
+            | AuditAction::TwoFactorFailed
+            | AuditAction::PasswordChanged
+            | AuditAction::UserCreated
+            | AuditAction::UserUpdated
+            | AuditAction::UserDeleted
+            | AuditAction::UserApproved
+            | AuditAction::UserDeactivated
+            | AuditAction::UserActivated
+            | AuditAction::RoleCreated
+            | AuditAction::RoleUpdated
+            | AuditAction::RoleDeleted
+            | AuditAction::RoleAssigned
+            | AuditAction::RoleUnassigned
+            | AuditAction::AppInstalled
+            | AuditAction::AppUninstalled
+            | AuditAction::AppStarted
+            | AuditAction::AppStopped
+            | AuditAction::AppRestarted
+            | AuditAction::AppConfigured
+            | AuditAction::AppUpdated
+            | AuditAction::AppUpdateFailed
+            | AuditAction::AppUpdateRollbackFailed
+            | AuditAction::AppRollbackFailed
+            | AuditAction::VpnProviderCreated
+            | AuditAction::VpnProviderUpdated
+            | AuditAction::VpnProviderDeleted
+            | AuditAction::VpnAssigned
+            | AuditAction::VpnRemoved
+            | AuditAction::SystemSettingChanged
+            | AuditAction::InviteCreated
+            | AuditAction::InviteUsed
+            | AuditAction::InviteDeleted
+            | AuditAction::AssistantBudgetWarning => true,
+        }
+    }
+
+    /// Every action that can be configured as a notification event.
+    pub fn notifiable() -> impl Iterator<Item = AuditAction> {
+        Self::all().filter(AuditAction::is_notifiable)
+    }
 }
 
 impl std::fmt::Display for AuditAction {
@@ -110,6 +212,11 @@ impl std::fmt::Display for AuditAction {
             AuditAction::AppRestarted => write!(f, "app_restarted"),
             AuditAction::AppConfigured => write!(f, "app_configured"),
             AuditAction::AppAccessed => write!(f, "app_accessed"),
+            AuditAction::AppUpdated => write!(f, "app_updated"),
+            AuditAction::AppUpdateFailed => write!(f, "app_update_failed"),
+            AuditAction::AppUpdateRollbackFailed => write!(f, "app_update_rollback_failed"),
+            AuditAction::AppRolledBack => write!(f, "app_rolled_back"),
+            AuditAction::AppRollbackFailed => write!(f, "app_rollback_failed"),
             AuditAction::VpnProviderCreated => write!(f, "vpn_provider_created"),
             AuditAction::VpnProviderUpdated => write!(f, "vpn_provider_updated"),
             AuditAction::VpnProviderDeleted => write!(f, "vpn_provider_deleted"),
@@ -119,6 +226,17 @@ impl std::fmt::Display for AuditAction {
             AuditAction::InviteCreated => write!(f, "invite_created"),
             AuditAction::InviteUsed => write!(f, "invite_used"),
             AuditAction::InviteDeleted => write!(f, "invite_deleted"),
+            AuditAction::AssistantBudgetWarning => write!(f, "assistant_budget_warning"),
+            AuditAction::AssistantToolCall => write!(f, "assistant_tool_call"),
+            AuditAction::AssistantActionProposed => write!(f, "assistant_action_proposed"),
+            AuditAction::AssistantActionConfirmed => write!(f, "assistant_action_confirmed"),
+            AuditAction::AssistantActionCancelled => write!(f, "assistant_action_cancelled"),
+            AuditAction::NotificationVerificationSent => {
+                write!(f, "notification_verification_sent")
+            }
+            AuditAction::NotificationDestinationVerified => {
+                write!(f, "notification_destination_verified")
+            }
             AuditAction::ApiAccess => write!(f, "api_access"),
         }
     }
@@ -198,6 +316,15 @@ mod tests {
         assert_eq!(AuditAction::AppStopped.to_string(), "app_stopped");
         assert_eq!(AuditAction::AppRestarted.to_string(), "app_restarted");
         assert_eq!(AuditAction::AppConfigured.to_string(), "app_configured");
+        assert_eq!(AuditAction::AppUpdated.to_string(), "app_updated");
+        assert_eq!(
+            AuditAction::AppUpdateFailed.to_string(),
+            "app_update_failed"
+        );
+        assert_eq!(
+            AuditAction::AppUpdateRollbackFailed.to_string(),
+            "app_update_rollback_failed"
+        );
         assert_eq!(AuditAction::AppAccessed.to_string(), "app_accessed");
     }
 
@@ -223,8 +350,64 @@ mod tests {
         );
         assert_eq!(AuditAction::InviteCreated.to_string(), "invite_created");
         assert_eq!(AuditAction::InviteUsed.to_string(), "invite_used");
+        assert_eq!(
+            AuditAction::AssistantBudgetWarning.to_string(),
+            "assistant_budget_warning"
+        );
+        assert_eq!(
+            AuditAction::AssistantToolCall.to_string(),
+            "assistant_tool_call"
+        );
+        assert_eq!(
+            AuditAction::AssistantActionProposed.to_string(),
+            "assistant_action_proposed"
+        );
+        assert_eq!(
+            AuditAction::AssistantActionConfirmed.to_string(),
+            "assistant_action_confirmed"
+        );
+        assert_eq!(
+            AuditAction::AssistantActionCancelled.to_string(),
+            "assistant_action_cancelled"
+        );
         assert_eq!(AuditAction::InviteDeleted.to_string(), "invite_deleted");
         assert_eq!(AuditAction::ApiAccess.to_string(), "api_access");
+    }
+
+    #[test]
+    fn audit_action_all_is_exhaustive_and_unique() {
+        let names: Vec<String> = AuditAction::all().map(|a| a.to_string()).collect();
+        assert_eq!(names.first().map(String::as_str), Some("login"));
+        assert_eq!(names.last().map(String::as_str), Some("api_access"));
+        let mut deduped = names.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(deduped.len(), names.len(), "duplicate Display values");
+    }
+
+    #[test]
+    fn audit_action_notifiable_excludes_noise() {
+        let names: Vec<String> = AuditAction::notifiable().map(|a| a.to_string()).collect();
+        for noise in [
+            "api_access",
+            "token_refresh",
+            "app_accessed",
+            "notification_verification_sent",
+            "notification_destination_verified",
+            "assistant_tool_call",
+            "assistant_action_proposed",
+            "assistant_action_confirmed",
+            "assistant_action_cancelled",
+            "app_rolled_back",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == noise),
+                "{noise} must be excluded"
+            );
+        }
+        assert_eq!(names.len(), AuditAction::all().count() - 10);
+        assert!(names.iter().any(|n| n == "assistant_budget_warning"));
+        assert!(names.iter().any(|n| n == "app_rollback_failed"));
     }
 
     // -------------------------------------------------------------------------

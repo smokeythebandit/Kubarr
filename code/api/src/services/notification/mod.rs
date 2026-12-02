@@ -1,6 +1,9 @@
 mod email;
 mod messagebird;
+pub mod quiet_hours;
+pub mod routing;
 mod telegram;
+pub mod verification;
 
 pub use email::EmailProvider;
 pub use messagebird::MessageBirdProvider;
@@ -12,13 +15,14 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::error::{AppError, Result};
 use crate::models::{
     audit_log::AuditAction, notification_channel, notification_event, notification_log,
-    user_notification, user_notification_pref,
+    role_permission, user, user_notification, user_notification_pref, user_role,
 };
 
 /// Notification channel types
@@ -134,7 +138,13 @@ pub struct NotificationService {
     email: Arc<RwLock<Option<EmailProvider>>>,
     telegram: Arc<RwLock<Option<TelegramProvider>>>,
     messagebird: Arc<RwLock<Option<MessageBirdProvider>>>,
+    /// `(count, max(updated_at))` of the channel table when providers were last loaded.
+    fingerprint: Arc<RwLock<Option<ChannelFingerprint>>>,
+    /// Providers that take precedence over the configured ones (tests and stubs).
+    overrides: Arc<RwLock<HashMap<ChannelType, Arc<dyn NotificationProvider>>>>,
 }
+
+type ChannelFingerprint = (i64, Option<chrono::DateTime<chrono::Utc>>);
 
 impl NotificationService {
     pub fn new() -> Self {
@@ -143,7 +153,43 @@ impl NotificationService {
             email: Arc::new(RwLock::new(None)),
             telegram: Arc::new(RwLock::new(None)),
             messagebird: Arc::new(RwLock::new(None)),
+            fingerprint: Arc::new(RwLock::new(None)),
+            overrides: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Route a channel through `provider` instead of the configured one, regardless of
+    /// the channel table. Meant for tests and local stubs; survives `init_providers`.
+    #[doc(hidden)]
+    pub async fn set_provider_override(&self, provider: Arc<dyn NotificationProvider>) {
+        self.overrides
+            .write()
+            .await
+            .insert(provider.channel_type(), provider);
+    }
+
+    async fn override_for(&self, channel_type: &str) -> Option<Arc<dyn NotificationProvider>> {
+        let channel = ChannelType::parse(channel_type)?;
+        self.overrides.read().await.get(&channel).cloned()
+    }
+
+    /// Send one message straight to `destination` over `channel_type`, bypassing event
+    /// settings and user preferences (used for verification codes). Not logged.
+    pub async fn send_direct(
+        &self,
+        channel_type: &str,
+        destination: &str,
+        title: &str,
+        body: &str,
+    ) -> SendResult {
+        self.refresh_or_warn().await;
+        let message = NotificationMessage {
+            recipient: destination.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            severity: NotificationSeverity::Info,
+        };
+        self.send_to_channel(channel_type, &message).await
     }
 
     pub async fn set_db(&self, db: DatabaseConnection) {
@@ -158,7 +204,15 @@ impl NotificationService {
             .as_ref()
             .ok_or_else(|| AppError::Internal("Database not initialized".to_string()))?;
 
-        // Load channel configurations
+        // Taken before loading so a concurrent change is picked up by the next refresh.
+        let fingerprint = Self::channel_fingerprint(db).await?;
+
+        // Build into locals and swap afterwards, so concurrent sends never see a
+        // transient all-None state. Channels that are disabled or removed end up None.
+        let mut email = None;
+        let mut telegram = None;
+        let mut messagebird = None;
+
         let channels = notification_channel::Entity::find()
             .filter(notification_channel::Column::Enabled.eq(true))
             .all(db)
@@ -171,22 +225,19 @@ impl NotificationService {
             match channel.channel_type.as_str() {
                 "email" => {
                     if let Ok(provider) = EmailProvider::from_config(&config) {
-                        let mut email_lock = self.email.write().await;
-                        *email_lock = Some(provider);
+                        email = Some(provider);
                         tracing::info!("Email notification provider initialized");
                     }
                 }
                 "telegram" => {
                     if let Ok(provider) = TelegramProvider::from_config(&config) {
-                        let mut telegram_lock = self.telegram.write().await;
-                        *telegram_lock = Some(provider);
+                        telegram = Some(provider);
                         tracing::info!("Telegram notification provider initialized");
                     }
                 }
                 "messagebird" => {
                     if let Ok(provider) = MessageBirdProvider::from_config(&config) {
-                        let mut messagebird_lock = self.messagebird.write().await;
-                        *messagebird_lock = Some(provider);
+                        messagebird = Some(provider);
                         tracing::info!("MessageBird notification provider initialized");
                     }
                 }
@@ -194,7 +245,58 @@ impl NotificationService {
             }
         }
 
+        *self.email.write().await = email;
+        *self.telegram.write().await = telegram;
+        *self.messagebird.write().await = messagebird;
+        *self.fingerprint.write().await = Some(fingerprint);
         Ok(())
+    }
+
+    /// Channel types that currently have a loaded provider.
+    #[doc(hidden)]
+    pub async fn configured_channels(&self) -> Vec<ChannelType> {
+        let mut channels = Vec::new();
+        if self.email.read().await.is_some() {
+            channels.push(ChannelType::Email);
+        }
+        if self.telegram.read().await.is_some() {
+            channels.push(ChannelType::Telegram);
+        }
+        if self.messagebird.read().await.is_some() {
+            channels.push(ChannelType::MessageBird);
+        }
+        channels
+    }
+
+    async fn channel_fingerprint(db: &DatabaseConnection) -> Result<ChannelFingerprint> {
+        let count = notification_channel::Entity::find().count(db).await? as i64;
+        let latest = notification_channel::Entity::find()
+            .order_by_desc(notification_channel::Column::UpdatedAt)
+            .one(db)
+            .await?
+            .map(|channel| channel.updated_at);
+        Ok((count, latest))
+    }
+
+    /// Reload providers if another replica changed the channel configuration.
+    pub async fn refresh_if_changed(&self) -> Result<()> {
+        let current = {
+            let db_lock = self.db.read().await;
+            match db_lock.as_ref() {
+                Some(db) => Self::channel_fingerprint(db).await?,
+                None => return Ok(()),
+            }
+        };
+        if self.fingerprint.read().await.as_ref() == Some(&current) {
+            return Ok(());
+        }
+        self.init_providers().await
+    }
+
+    async fn refresh_or_warn(&self) {
+        if let Err(e) = self.refresh_if_changed().await {
+            tracing::warn!("Failed to refresh notification providers: {}", e);
+        }
     }
 
     /// Send a notification for an audit event
@@ -205,11 +307,18 @@ impl NotificationService {
         username: Option<&str>,
         details: Option<&str>,
     ) -> Result<()> {
+        self.refresh_or_warn().await;
         let db_lock = self.db.read().await;
         let db = match db_lock.as_ref() {
             Some(db) => db,
             None => return Ok(()), // Silently skip if DB not initialized
         };
+
+        // Noise types are not configurable in the UI, so a stale enabled row must
+        // not dispatch them.
+        if !action.is_notifiable() {
+            return Ok(());
+        }
 
         let event_type = action.to_string();
 
@@ -234,22 +343,57 @@ impl NotificationService {
         // Create notification title and body
         let title = format_event_title(action);
         let body = format_event_body(action, username, details);
+        // External channels this event is routed to. A failed lookup must not
+        // cost the bell, so it only skips the external channels.
+        let routed = match routing::routed_channels(db, &event_type).await {
+            Ok(routed) => routed,
+            Err(e) => {
+                tracing::warn!(event_type = %event_type, "Notification route lookup failed: {}", e);
+                std::collections::HashSet::new()
+            }
+        };
 
-        // Create in-app notification for all users or specific user
-        if let Some(uid) = user_id {
-            self.create_user_notification(db, uid, &title, &body, &event_type, severity)
-                .await?;
-        } else {
-            // For system-wide events, notify all admin users
-            // (simplified: just log for now, can be extended)
-            tracing::debug!("System notification: {} - {}", title, body);
-        }
+        let Some(uid) = user_id else {
+            // System-wide events go to everyone who manages settings. One failing
+            // recipient must not stop the others.
+            for uid in settings_managers(db).await? {
+                if let Err(e) = self
+                    .notify_user(db, uid, &title, &body, &event_type, severity, &routed)
+                    .await
+                {
+                    tracing::warn!(user_id = uid, "System notification failed: {}", e);
+                }
+            }
+            return Ok(());
+        };
+        self.notify_user(db, uid, &title, &body, &event_type, severity, &routed)
+            .await
+    }
 
-        // Send external notifications
-        self.send_external_notifications(db, user_id, &title, &body, &event_type, severity)
+    /// In-app notification plus the user's verified destinations on `routed` channels.
+    #[allow(clippy::too_many_arguments)]
+    async fn notify_user(
+        &self,
+        db: &DatabaseConnection,
+        user_id: i64,
+        title: &str,
+        body: &str,
+        event_type: &str,
+        severity: NotificationSeverity,
+        routed: &std::collections::HashSet<ChannelType>,
+    ) -> Result<()> {
+        self.create_user_notification(db, user_id, title, body, event_type, severity)
             .await?;
-
-        Ok(())
+        self.send_external_notifications(
+            db,
+            Some(user_id),
+            title,
+            body,
+            event_type,
+            severity,
+            routed,
+        )
+        .await
     }
 
     /// Create an in-app notification for a user
@@ -276,7 +420,8 @@ impl NotificationService {
         Ok(())
     }
 
-    /// Send notifications through external channels
+    /// Send notifications through the external channels in `routed`.
+    #[allow(clippy::too_many_arguments)]
     async fn send_external_notifications(
         &self,
         db: &DatabaseConnection,
@@ -285,6 +430,7 @@ impl NotificationService {
         body: &str,
         event_type: &str,
         severity: NotificationSeverity,
+        routed: &std::collections::HashSet<ChannelType>,
     ) -> Result<()> {
         // If we have a specific user, check their preferences
         if let Some(uid) = user_id {
@@ -294,9 +440,40 @@ impl NotificationService {
                 .filter(user_notification_pref::Column::Verified.eq(true))
                 .all(db)
                 .await?;
-
-            for pref in prefs {
+            // Quiet hours hold external messages; the bell was already written.
+            // A failed lookup sends rather than risk losing the message.
+            let now = chrono::Utc::now();
+            let hold_until = match quiet_hours::hold_until(db, uid, severity, now).await {
+                Ok(until) => until,
+                Err(e) => {
+                    tracing::warn!(user_id = uid, "Quiet hours lookup failed: {}", e);
+                    None
+                }
+            };
+            for pref in prefs.into_iter().filter(|pref| {
+                ChannelType::parse(&pref.channel_type).is_some_and(|c| routed.contains(&c))
+            }) {
                 if let Some(destination) = &pref.destination {
+                    if let Some(deliver_after) = hold_until {
+                        let held = quiet_hours::HeldMessage {
+                            user_id: uid,
+                            channel_type: &pref.channel_type,
+                            event_type,
+                            title,
+                            body,
+                            severity,
+                        };
+                        // A failed hold sends now rather than lose the message.
+                        match quiet_hours::hold(db, &held, now, deliver_after).await {
+                            Ok(()) => continue,
+                            Err(e) => tracing::warn!(
+                                user_id = uid,
+                                channel = %pref.channel_type,
+                                "Holding a notification for quiet hours failed; sending now: {}",
+                                e
+                            ),
+                        }
+                    }
                     let message = NotificationMessage {
                         recipient: destination.clone(),
                         title: title.to_string(),
@@ -321,12 +498,29 @@ impl NotificationService {
         Ok(())
     }
 
+    /// Whether `channel_type` has a provider to send through (configured and
+    /// enabled, or overridden).
+    async fn has_provider(&self, channel_type: &str) -> bool {
+        if self.override_for(channel_type).await.is_some() {
+            return true;
+        }
+        match channel_type {
+            "email" => self.email.read().await.is_some(),
+            "telegram" => self.telegram.read().await.is_some(),
+            "messagebird" => self.messagebird.read().await.is_some(),
+            _ => false,
+        }
+    }
+
     /// Send a message to a specific channel
     async fn send_to_channel(
         &self,
         channel_type: &str,
         message: &NotificationMessage,
     ) -> SendResult {
+        if let Some(provider) = self.override_for(channel_type).await {
+            return provider.send(message).await;
+        }
         match channel_type {
             "email" => {
                 let email_lock = self.email.read().await;
@@ -356,9 +550,9 @@ impl NotificationService {
     }
 
     /// Log a notification delivery attempt
-    async fn log_notification(
+    async fn log_notification<C: sea_orm::ConnectionTrait>(
         &self,
-        db: &DatabaseConnection,
+        db: &C,
         user_id: Option<i64>,
         channel_type: &str,
         event_type: &str,
@@ -385,6 +579,10 @@ impl NotificationService {
 
     /// Test a notification channel
     pub async fn test_channel(&self, channel_type: &str, destination: &str) -> SendResult {
+        self.refresh_or_warn().await;
+        if let Some(provider) = self.override_for(channel_type).await {
+            return provider.test(destination).await;
+        }
         match channel_type {
             "email" => {
                 let email_lock = self.email.read().await;
@@ -526,8 +724,43 @@ impl Clone for NotificationService {
             email: Arc::clone(&self.email),
             telegram: Arc::clone(&self.telegram),
             messagebird: Arc::clone(&self.messagebird),
+            fingerprint: Arc::clone(&self.fingerprint),
+            overrides: Arc::clone(&self.overrides),
         }
     }
+}
+
+/// Active users holding `settings.manage` through any of their roles.
+async fn settings_managers(db: &DatabaseConnection) -> Result<Vec<i64>> {
+    let role_ids: Vec<i64> = role_permission::Entity::find()
+        .filter(role_permission::Column::Permission.eq("settings.manage"))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|permission| permission.role_id)
+        .collect();
+    if role_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let user_ids: Vec<i64> = user_role::Entity::find()
+        .filter(user_role::Column::RoleId.is_in(role_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|assignment| assignment.user_id)
+        .collect();
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(user::Entity::find()
+        .filter(user::Column::Id.is_in(user_ids))
+        .filter(user::Column::IsActive.eq(true))
+        .order_by_asc(user::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|user| user.id)
+        .collect())
 }
 
 /// Format a human-readable title for an audit event
@@ -564,6 +797,11 @@ fn format_event_title(action: &AuditAction) -> String {
         AuditAction::AppRestarted => "App Restarted".to_string(),
         AuditAction::AppConfigured => "App Configured".to_string(),
         AuditAction::AppAccessed => "App Accessed".to_string(),
+        AuditAction::AppUpdated => "App Updated".to_string(),
+        AuditAction::AppUpdateFailed => "App Update Failed".to_string(),
+        AuditAction::AppUpdateRollbackFailed => "App Update Rollback Failed".to_string(),
+        AuditAction::AppRolledBack => "App Rolled Back".to_string(),
+        AuditAction::AppRollbackFailed => "App Rollback Failed".to_string(),
         // VPN management
         AuditAction::VpnProviderCreated => "VPN Provider Created".to_string(),
         AuditAction::VpnProviderUpdated => "VPN Provider Updated".to_string(),
@@ -575,6 +813,16 @@ fn format_event_title(action: &AuditAction) -> String {
         AuditAction::InviteCreated => "Invite Link Created".to_string(),
         AuditAction::InviteUsed => "Invite Link Used".to_string(),
         AuditAction::InviteDeleted => "Invite Link Deleted".to_string(),
+        AuditAction::AssistantBudgetWarning => "Assistant Budget Almost Used".to_string(),
+        AuditAction::AssistantToolCall => "Assistant Looked Something Up".to_string(),
+        AuditAction::AssistantActionProposed => "Assistant Proposed an Action".to_string(),
+        AuditAction::AssistantActionConfirmed => "Assistant Action Run".to_string(),
+        AuditAction::AssistantActionCancelled => "Assistant Action Cancelled".to_string(),
+        // Notification destinations
+        AuditAction::NotificationVerificationSent => "Verification Code Sent".to_string(),
+        AuditAction::NotificationDestinationVerified => {
+            "Notification Destination Verified".to_string()
+        }
         // API
         AuditAction::ApiAccess => "API Access".to_string(),
     }
@@ -737,6 +985,43 @@ fn format_event_body(
                 format!("User {} accessed {}", user, detail)
             }
         }
+        // Automatic updates: details carry app, from/to version and first diagnostic line.
+        AuditAction::AppUpdated => {
+            if detail.is_empty() {
+                "App updated".to_string()
+            } else {
+                format!("App updated: {}", detail)
+            }
+        }
+        // Neutral: details say whether it was rolled back or left unchanged.
+        AuditAction::AppUpdateFailed => {
+            if detail.is_empty() {
+                "App update failed".to_string()
+            } else {
+                format!("App update failed: {}", detail)
+            }
+        }
+        AuditAction::AppUpdateRollbackFailed => {
+            if detail.is_empty() {
+                "App update failed and the rollback also failed".to_string()
+            } else {
+                format!("App update failed and the rollback also failed: {}", detail)
+            }
+        }
+        AuditAction::AppRolledBack => {
+            if detail.is_empty() {
+                "App rolled back".to_string()
+            } else {
+                format!("App rolled back: {}", detail)
+            }
+        }
+        AuditAction::AppRollbackFailed => {
+            if detail.is_empty() {
+                "App rollback failed".to_string()
+            } else {
+                format!("App rollback failed: {}", detail)
+            }
+        }
         // VPN management: details may contain provider credentials, so never include them.
         AuditAction::VpnProviderCreated => format!("User {} created a VPN provider", user),
         AuditAction::VpnProviderUpdated => format!("User {} changed VPN provider settings", user),
@@ -771,6 +1056,48 @@ fn format_event_body(
             } else {
                 format!("Invite link deleted by {}: {}", user, detail)
             }
+        }
+        AuditAction::AssistantToolCall => {
+            if detail.is_empty() {
+                format!("The AI assistant looked something up for {user}")
+            } else {
+                format!("The AI assistant looked something up for {user}: {detail}")
+            }
+        }
+        AuditAction::AssistantActionProposed => {
+            if detail.is_empty() {
+                format!("The AI assistant proposed an action to {user}")
+            } else {
+                format!("The AI assistant proposed an action to {user}: {detail}")
+            }
+        }
+        AuditAction::AssistantActionConfirmed => {
+            if detail.is_empty() {
+                format!("{user} ran an action the AI assistant proposed")
+            } else {
+                format!("{user} ran an action the AI assistant proposed: {detail}")
+            }
+        }
+        AuditAction::AssistantActionCancelled => {
+            if detail.is_empty() {
+                format!("{user} cancelled an action the AI assistant proposed")
+            } else {
+                format!("{user} cancelled an action the AI assistant proposed: {detail}")
+            }
+        }
+        AuditAction::AssistantBudgetWarning => {
+            if detail.is_empty() {
+                "The AI assistant has used 80 % of its monthly budget".to_string()
+            } else {
+                format!("The AI assistant has used 80 % of its monthly budget: {detail}")
+            }
+        }
+        // Notification destinations
+        AuditAction::NotificationVerificationSent => {
+            format!("Verification code sent to {}", user)
+        }
+        AuditAction::NotificationDestinationVerified => {
+            format!("User {} verified a notification destination", user)
         }
         // API
         AuditAction::ApiAccess => {
@@ -1279,6 +1606,20 @@ mod tests {
             Some("editor -> alice"),
         );
         assert_eq!(body, "Role unassigned by admin: editor -> alice");
+    }
+
+    #[test]
+    fn test_update_failed_title_and_body() {
+        let title = format_event_title(&AuditAction::AppUpdateFailed);
+        assert!(title.to_lowercase().contains("update failed"));
+        let body = format_event_body(
+            &AuditAction::AppUpdateFailed,
+            None,
+            Some("sonarr 4.0.1 -> 4.0.2: CrashLoopBackOff"),
+        );
+        assert!(body.contains("sonarr"));
+        assert!(body.contains("4.0.1"));
+        assert!(body.contains("4.0.2"));
     }
 
     #[test]
@@ -1952,6 +2293,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_event_fans_out_to_settings_managers_only() {
+        use crate::models::{
+            notification_event, notification_log, role, role_permission, user_role,
+        };
+        use sea_orm::Set;
+        let svc = NotificationService::new();
+        let db = make_db().await;
+        insert_test_user(&db, 71).await; // manages settings
+        insert_test_user(&db, 72).await; // does not
+        let ops = role::ActiveModel {
+            name: Set("fanout-ops".into()),
+            description: Set(None),
+            is_system: Set(false),
+            requires_2fa: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("role");
+        let viewer = role::ActiveModel {
+            name: Set("fanout-viewer".into()),
+            description: Set(None),
+            is_system: Set(false),
+            requires_2fa: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("role");
+        for (role_id, permission) in [(ops.id, "settings.manage"), (viewer.id, "settings.view")] {
+            role_permission::ActiveModel {
+                role_id: Set(role_id),
+                permission: Set(permission.into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .expect("permission");
+        }
+        for (user_id, role_id) in [(71, ops.id), (72, viewer.id)] {
+            user_role::ActiveModel {
+                user_id: Set(user_id),
+                role_id: Set(role_id),
+            }
+            .insert(&db)
+            .await
+            .expect("user role");
+            insert_user_pref(&db, user_id, "telegram", Some("chat"), true, true).await;
+        }
+        notification_event::Entity::update_many()
+            .col_expr(notification_event::Column::Enabled, true.into())
+            .filter(notification_event::Column::EventType.eq("app_update_rollback_failed"))
+            .exec(&db)
+            .await
+            .expect("enable");
+        svc.set_db(db.clone()).await;
+
+        svc.notify_event(
+            &AuditAction::AppUpdateRollbackFailed,
+            None,
+            None,
+            Some("app=sonarr from=1 to=2"),
+        )
+        .await
+        .expect("notify");
+
+        assert_eq!(svc.get_unread_count(71).await.expect("count"), 1);
+        assert_eq!(svc.get_unread_count(72).await.expect("count"), 0);
+        let external: Vec<Option<i64>> = notification_log::Entity::find()
+            .all(&db)
+            .await
+            .expect("logs")
+            .into_iter()
+            .map(|log| log.user_id)
+            .collect();
+        assert_eq!(external, vec![Some(71)]);
+    }
+
+    #[tokio::test]
     async fn notify_event_with_user_id_creates_notification() {
         let svc = NotificationService::new();
         let db = make_db().await;
@@ -2023,7 +2445,7 @@ mod tests {
         let notifications = svc.get_user_notifications(10, 10, 0).await.expect("get");
         assert_eq!(notifications.len(), 1);
         let notif_id = notifications[0].id;
-        assert_eq!(notifications[0].read, false);
+        assert!(!notifications[0].read);
 
         // mark_as_read
         svc.mark_as_read(notif_id, 10).await.expect("mark_as_read");
@@ -2076,6 +2498,17 @@ mod tests {
     // -------------------------------------------------------------------------
     // init_providers — with actual channel records in DB
     // -------------------------------------------------------------------------
+
+    /// Route the `login` event to `channel` so external sends are attempted.
+    async fn route_login(db: &sea_orm::DatabaseConnection, channel: ChannelType) {
+        routing::set_routes(
+            db,
+            "login",
+            &std::collections::HashMap::from([(channel, true)]),
+        )
+        .await
+        .expect("route login");
+    }
 
     async fn insert_channel(
         db: &sea_orm::DatabaseConnection,
@@ -2289,6 +2722,7 @@ mod tests {
 
         // Add a user pref for email (enabled + verified + with destination)
         insert_user_pref(&db, 20, "email", Some("to@example.com"), true, true).await;
+        route_login(&db, ChannelType::Email).await;
 
         // Add email channel so init_providers can load it
         let email_config = serde_json::json!({
@@ -2381,6 +2815,7 @@ mod tests {
 
         // User pref for telegram with destination, but no provider loaded
         insert_user_pref(&db, 40, "telegram", Some("123456789"), true, true).await;
+        route_login(&db, ChannelType::Telegram).await;
 
         svc.set_db(db.clone()).await;
         // Do NOT call init_providers, so telegram provider stays None
@@ -2415,6 +2850,7 @@ mod tests {
 
         // Add user pref for telegram with a destination (chat ID)
         insert_user_pref(&db, 30, "telegram", Some("987654321"), true, true).await;
+        route_login(&db, ChannelType::Telegram).await;
 
         // Add telegram channel so init_providers loads the TelegramProvider
         let telegram_config = serde_json::json!({
@@ -2457,6 +2893,7 @@ mod tests {
 
         // Add user pref for messagebird with a phone number destination
         insert_user_pref(&db, 31, "messagebird", Some("+15550001234"), true, true).await;
+        route_login(&db, ChannelType::MessageBird).await;
 
         // Add messagebird channel so init_providers loads the MessageBirdProvider
         let mb_config = serde_json::json!({

@@ -1,5 +1,6 @@
 import { AppIcon, useIconColors } from '../components/AppIcon'
 import { useMonitoring } from '../contexts/MonitoringContext'
+import { useAuth } from '../contexts/AuthContext'
 import { useQuery } from '@tanstack/react-query'
 import { useMemo, useRef } from 'react'
 import { monitoringApi } from '../api/monitoring'
@@ -7,6 +8,12 @@ import { MiniSparkline } from './MonitoringPage'
 import { Cpu, MemoryStick, Container, HardDrive, Activity, AlertCircle, CheckCircle2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { appsApi } from '../api/apps'
+import { updatesApi } from '../api/updates'
+import { useAutoUpdateStatus } from './autoUpdateStatus'
+import { CLASSES_WITH_FLOW_COUNTS, formatBandwidth, totalByteRate } from '../api/networking'
+import { useFlowClasses } from '../hooks/useFlowClasses'
+import { FlowSplitBar } from '../components/networking/FlowSplitBar'
+import { flowClassStyle } from '../components/networking/flowClasses'
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B'
@@ -146,10 +153,11 @@ export default function Dashboard() {
     appStates,
     appStatuses,
   } = useMonitoring()
+  const { canAccessApp, hasPermission } = useAuth()
 
   const installedApps = useMemo(() => catalog.filter((app) => installedAppNames.includes(app.name)), [catalog, installedAppNames])
-  // Only show apps that can be opened (browseable)
-  const openableApps = useMemo(() => installedApps.filter((app) => app.is_browseable), [installedApps])
+  // Only show apps the user can open: browseable and granted by one of their roles
+  const openableApps = installedApps.filter((app) => app.is_browseable && canAccessApp(app.name))
 
   // Cache the last known app count in localStorage so loading skeletons match
   const skeletonAppCount = useRef(
@@ -174,12 +182,32 @@ export default function Dashboard() {
     () => Object.values(appStates).filter((state) => state.update_available),
     [appStates]
   )
+  const majorUpdateCount = useMemo(
+    () => availableUpdates.filter((state) => state.available_update_kind === 'major').length,
+    [availableUpdates]
+  )
+  const canViewSettings = hasPermission('settings.view')
+  const { data: updateSettings } = useQuery({
+    queryKey: ['updates', 'settings'],
+    queryFn: updatesApi.getSettings,
+    enabled: canViewSettings,
+    staleTime: 60000,
+    // The line itself re-renders every minute; refetch to pick up edits.
+    refetchInterval: 5 * 60_000,
+  })
+  const autoUpdateLine = useAutoUpdateStatus(updateSettings)
   const availableUpdateApps = useMemo(
     () => availableUpdates
       .map((state) => catalog.find((app) => app.name === state.app_name))
       .filter((app): app is NonNullable<typeof app> => Boolean(app)),
     [availableUpdates, catalog]
   )
+
+  // Where network traffic is headed: internet, LAN, or pod-to-pod. Measured by
+  // Hubble, so it answers a question the byte counters cannot.
+  const { data: flowClasses } = useFlowClasses('15m')
+  const flowTotals = flowClasses?.totals
+  const flowsAvailable = Boolean(flowClasses) && !flowClasses?.stale && Boolean(flowTotals)
 
   // Fetch cluster network history for sparkline
   const { data: networkHistory } = useQuery({
@@ -391,9 +419,12 @@ export default function Dashboard() {
               )}
             </Link>
 
-            {/* Network Traffic */}
+            {/* Network Traffic
+                Two measures, because neither alone answers the question: bytes
+                say how much, and the class split says where it went. The tile
+                leads to /networking, where both are broken out in full. */}
             <Link
-              to="/resources"
+              to="/networking"
               className="relative bg-gradient-to-br from-white to-gray-50 dark:from-gray-800 dark:to-gray-900 rounded-xl p-5 h-[125px] border border-gray-200/60 dark:border-gray-700/60 shadow-[0_4px_12px_rgba(0,0,0,0.05),0_1px_3px_rgba(0,0,0,0.1)] dark:shadow-[0_4px_12px_rgba(0,0,0,0.3),inset_0_1px_0_rgba(255,255,255,0.05)] hover:shadow-[0_12px_28px_rgba(34,197,94,0.2),0_4px_8px_rgba(0,0,0,0.1)] dark:hover:shadow-[0_12px_28px_rgba(34,197,94,0.25)] hover:-translate-y-1 transition-all duration-200 cursor-pointer group overflow-hidden flex flex-col justify-between"
             >
               <div className="absolute inset-0 bg-gradient-to-br from-green-500/10 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none" />
@@ -401,19 +432,57 @@ export default function Dashboard() {
                 <div className="p-2.5 bg-gradient-to-br from-green-500/20 to-green-600/10 rounded-xl shadow-inner group-hover:from-green-500/30 group-hover:to-green-600/20 transition-colors">
                   <Activity className="w-5 h-5 text-green-500 dark:text-green-400" />
                 </div>
-                <div className="flex-1">
+                <div className="flex-1 min-w-0">
                   <div className="text-gray-500 dark:text-gray-400 text-sm font-medium">Network I/O</div>
+                  {flowsAvailable && flowTotals && (
+                    <div className="text-xs text-gray-400 dark:text-gray-500">
+                      {formatBandwidth(totalByteRate(flowTotals))} to the network
+                    </div>
+                  )}
                 </div>
                 <div className="text-right">
                   <div className="text-sm font-bold text-green-500 dark:text-green-400">↓ {formatBytesPerSec(clusterMetrics.network_receive_bytes_per_sec)}</div>
                   <div className="text-sm font-bold text-red-500 dark:text-red-400">↑ {formatBytesPerSec(clusterMetrics.network_transmit_bytes_per_sec)}</div>
                 </div>
               </div>
-              {networkHistory?.rx_series && networkHistory.rx_series.length >= 2 && (
+
+              {flowsAvailable && flowTotals ? (
+                <div className="relative">
+                  <FlowSplitBar totals={flowTotals} height={6} />
+                  {/* Four labelled figures do not fit across a 125px tile --
+                      they truncate to "Int…" and wrap. The bar carries the
+                      split (each segment has its own tooltip) and this line
+                      names whichever class dominates it; the full breakdown is
+                      one click away on the network page. */}
+                  {(() => {
+                    const total = totalByteRate(flowTotals)
+                    // Storage is excluded here for the same reason it is
+                    // excluded from the total: it is the same bytes written
+                    // down after arriving, so it would always dominate a bar
+                    // that is meant to show where traffic went.
+                    const [leader] = [...CLASSES_WITH_FLOW_COUNTS].sort(
+                      (a, b) => flowTotals[b].bytes_per_sec - flowTotals[a].bytes_per_sec
+                    )
+                    const share = total > 0 ? (flowTotals[leader].bytes_per_sec / total) * 100 : 0
+                    const style = flowClassStyle(leader)
+                    return (
+                      <div className="mt-1.5 flex items-center gap-1.5 text-[11px]">
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${style.swatch}`} />
+                        <span className="text-gray-500 dark:text-gray-400">
+                          mostly {style.label}
+                        </span>
+                        <span className="font-mono font-semibold text-gray-700 dark:text-gray-200">
+                          {share.toFixed(0)}%
+                        </span>
+                      </div>
+                    )
+                  })()}
+                </div>
+              ) : networkHistory?.rx_series && networkHistory.rx_series.length >= 2 ? (
                 <div className="relative -mx-5 -mb-5">
                   <MiniSparkline data={networkHistory.rx_series} color="green" secondaryData={networkHistory.tx_series} secondaryColor="red" height={45} interactive formatValue={formatBytesPerSec} />
                 </div>
-              )}
+              ) : null}
             </Link>
 
             {/* Running Containers */}
@@ -465,6 +534,14 @@ export default function Dashboard() {
                           <CheckCircle2 className="w-5 h-5 text-emerald-500 dark:text-emerald-400" />
                           <span className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">All apps current</span>
                         </div>
+                      )}
+                      {majorUpdateCount > 0 && (
+                        <div className="text-xs font-medium text-amber-700 dark:text-amber-300">
+                          {majorUpdateCount} major update{majorUpdateCount === 1 ? '' : 's'} need{majorUpdateCount === 1 ? 's' : ''} review
+                        </div>
+                      )}
+                      {autoUpdateLine && (
+                        <div className="text-xs text-gray-500 dark:text-gray-400">{autoUpdateLine}</div>
                       )}
                     </div>
                     {availableUpdates.length > 0 && (

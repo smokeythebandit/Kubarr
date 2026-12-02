@@ -1,5 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
+    response::IntoResponse,
     routing::get,
     Json, Router,
 };
@@ -14,7 +15,8 @@ use crate::services::k8s::{PodMetrics, PodStatus, ServiceEndpoint};
 use crate::state::AppState;
 
 /// VictoriaMetrics URL (inside cluster)
-const VICTORIAMETRICS_URL: &str = "http://victoriametrics.victoriametrics.svc.cluster.local:8428";
+pub(crate) const VICTORIAMETRICS_URL: &str =
+    "http://victoriametrics.victoriametrics.svc.cluster.local:8428";
 
 /// Create monitoring routes
 pub fn monitoring_routes(state: AppState) -> Router {
@@ -138,7 +140,32 @@ pub struct AppHealth {
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 pub struct PodQuery {
     pub namespace: Option<String>,
+    /// Comma-separated namespaces, so one dashboard load is one request
+    /// instead of one request per namespace.
+    pub namespaces: Option<String>,
     pub app: Option<String>,
+}
+
+impl PodQuery {
+    /// Namespaces this query asks about, falling back to the single-namespace
+    /// form and finally to the historical default.
+    pub fn requested_namespaces(&self) -> Vec<String> {
+        if let Some(list) = self.namespaces.as_deref() {
+            let names: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if !names.is_empty() {
+                return names;
+            }
+        }
+        vec![self
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "media".to_string())]
+    }
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
@@ -172,13 +199,26 @@ pub struct ClusterMetricsHistory {
 // ============================================================================
 
 async fn query_vm(query: &str) -> Vec<serde_json::Value> {
+    query_vm_with_timeout(query, 10).await
+}
+
+/// An instant query: one sample per series, shaped `{"value": [t, "n"]}`.
+///
+/// This is not interchangeable with a range query. A range query returns
+/// `{"values": [[t, "n"], ...]}`, and asking for a range whose start equals its
+/// end returns no points at all -- VictoriaMetrics finds the series and hands
+/// back an empty matrix. Anything that wants "the rate right now" belongs here.
+pub(crate) async fn query_vm_with_timeout(
+    query: &str,
+    timeout_seconds: u64,
+) -> Vec<serde_json::Value> {
     let client = reqwest::Client::new();
     let url = format!("{}/api/v1/query", VICTORIAMETRICS_URL);
 
     match client
         .get(&url)
         .query(&[("query", query)])
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(timeout_seconds))
         .send()
         .await
     {
@@ -197,7 +237,27 @@ async fn query_vm(query: &str) -> Vec<serde_json::Value> {
     }
 }
 
-async fn query_vm_range(query: &str, start: f64, end: f64, step: &str) -> Vec<serde_json::Value> {
+pub(crate) async fn query_vm_range(
+    query: &str,
+    start: f64,
+    end: f64,
+    step: &str,
+) -> Vec<serde_json::Value> {
+    query_vm_range_with_timeout(query, start, end, step, 15).await
+}
+
+/// Range query with an explicit timeout.
+///
+/// Callers that merely enrich a response pass a short one: when VictoriaMetrics
+/// is absent, waiting the default on every query turns an optional panel into a
+/// page that appears to hang.
+pub(crate) async fn query_vm_range_with_timeout(
+    query: &str,
+    start: f64,
+    end: f64,
+    step: &str,
+    timeout_seconds: u64,
+) -> Vec<serde_json::Value> {
     let client = reqwest::Client::new();
     let url = format!("{}/api/v1/query_range", VICTORIAMETRICS_URL);
 
@@ -209,7 +269,7 @@ async fn query_vm_range(query: &str, start: f64, end: f64, step: &str) -> Vec<se
             ("end", &end.to_string()),
             ("step", step),
         ])
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(timeout_seconds))
         .send()
         .await
     {
@@ -1168,19 +1228,83 @@ async fn get_pods(
     State(state): State<AppState>,
     Query(query): Query<PodQuery>,
     _auth: Authorized<MonitoringView>,
-) -> Result<Json<Vec<PodStatus>>> {
-    let namespace = query.namespace.unwrap_or_else(|| "media".to_string());
+) -> Result<impl IntoResponse> {
+    let namespaces = query.requested_namespaces();
+    let db = state.get_db().await.ok();
+    let client = state.k8s_client.read().await;
 
-    let pods = if let Some(client) = state.k8s_client.read().await.as_ref() {
-        client
-            .get_pod_status(&namespace, query.app.as_deref())
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+    let pods = pods_for(
+        db.as_ref(),
+        client.as_ref(),
+        &namespaces,
+        query.app.as_deref(),
+    )
+    .await;
+
+    // How long ago the watch last reported in, so a stale dashboard can be
+    // diagnosed from the response alone. Absent when no watch has ever synced.
+    let watch_age = match db.as_ref() {
+        Some(db) => crate::services::pod_cache::heartbeat_age(db).await,
+        None => None,
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    let (name, value) = crate::endpoints::short_cache(5);
+    headers.insert(name, value);
+    if let Some(age) = watch_age {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&age.to_string()) {
+            headers.insert(
+                axum::http::HeaderName::from_static("x-pod-watch-age-seconds"),
+                value,
+            );
+        }
+    }
+
+    Ok((headers, Json(pods)))
+}
+
+/// Pod status for each namespace, preferring the worker's watch over live reads.
+///
+/// The cache answers only for namespaces the watch has actually observed while
+/// its stream is healthy; anything else falls through to Kubernetes, so a dead
+/// worker degrades performance rather than correctness.
+async fn pods_for(
+    db: Option<&sea_orm::DatabaseConnection>,
+    client: Option<&crate::services::K8sClient>,
+    namespaces: &[String],
+    app: Option<&str>,
+) -> Vec<PodStatus> {
+    use crate::services::{pod_cache, pod_watch};
+
+    let mut cached = match db {
+        Some(db) => {
+            pod_cache::fresh_namespaces(db, namespaces, pod_watch::MAX_STREAM_SILENCE).await
+        }
+        None => std::collections::HashMap::new(),
     };
 
-    Ok(Json(pods))
+    let mut pods: Vec<PodStatus> = Vec::new();
+    for namespace in namespaces {
+        match cached.remove(namespace) {
+            Some(observed) => pods.extend(
+                observed
+                    .into_iter()
+                    .filter(|pod| app.is_none_or(|app| pod.app == app)),
+            ),
+            // One unreadable namespace must not blank the whole response.
+            None => {
+                if let Some(client) = client {
+                    pods.extend(
+                        client
+                            .get_pod_status(namespace, app)
+                            .await
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+    }
+
+    pods
 }
 
 /// Get pod metrics
@@ -1361,6 +1485,37 @@ async fn check_metrics_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query(namespace: Option<&str>, namespaces: Option<&str>) -> PodQuery {
+        PodQuery {
+            namespace: namespace.map(ToString::to_string),
+            namespaces: namespaces.map(ToString::to_string),
+            app: None,
+        }
+    }
+
+    #[test]
+    fn pod_query_accepts_one_namespace_or_many() {
+        assert_eq!(
+            query(Some("sonarr"), None).requested_namespaces(),
+            ["sonarr"]
+        );
+        // One dashboard load watches a dozen namespaces; it should ask once.
+        assert_eq!(
+            query(None, Some("sonarr,radarr,jackett")).requested_namespaces(),
+            ["sonarr", "radarr", "jackett"]
+        );
+        // Hand-built query strings bring blanks and stray whitespace.
+        assert_eq!(
+            query(None, Some("sonarr,, radarr ")).requested_namespaces(),
+            ["sonarr", "radarr"]
+        );
+        assert_eq!(query(None, None).requested_namespaces(), ["media"]);
+        assert_eq!(
+            query(Some("sonarr"), Some("")).requested_namespaces(),
+            ["sonarr"]
+        );
+    }
 
     fn sample(metric_value: &str, ts: f64, node: &str, instance: &str) -> serde_json::Value {
         serde_json::json!({
@@ -1762,9 +1917,64 @@ mod tests {
         assert!(json["cpu_series"].is_array());
     }
 
+    /// With no Kubernetes client at all, anything returned must have come from
+    /// the cache — which is exactly what the dashboard's hot path relies on.
+    #[tokio::test]
+    async fn serves_pods_from_the_watch_cache_without_a_cluster() {
+        use crate::services::k8s::PodStatus;
+        use crate::services::pod_cache::{self, CachedPod};
+
+        let db = crate::application::database::connect_with_url("sqlite::memory:")
+            .await
+            .expect("in-memory db");
+        let observed = CachedPod {
+            pod: PodStatus {
+                name: "sonarr-0".to_string(),
+                app: "sonarr".to_string(),
+                namespace: "sonarr".to_string(),
+                status: "Running".to_string(),
+                ready: true,
+                restart_count: 0,
+                containers: Vec::new(),
+                age: "1m".to_string(),
+                node: None,
+                ip: None,
+                cpu_usage: None,
+                memory_usage: None,
+            },
+            created_unix: None,
+        };
+        pod_cache::store_namespace(&db, "sonarr", &[observed])
+            .await
+            .expect("store");
+        pod_cache::touch_heartbeat(&db).await.expect("heartbeat");
+
+        let pods = super::pods_for(Some(&db), None, &["sonarr".to_string()], None).await;
+
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].name, "sonarr-0");
+    }
+
+    /// A namespace the watch has never reported must not read as "no pods".
+    #[tokio::test]
+    async fn an_unobserved_namespace_yields_nothing_from_cache_alone() {
+        let db = crate::application::database::connect_with_url("sqlite::memory:")
+            .await
+            .expect("in-memory db");
+        crate::services::pod_cache::touch_heartbeat(&db)
+            .await
+            .expect("heartbeat");
+
+        // No client to fall back to here, so the empty result proves only that
+        // the cache declined to answer; get_pods would query Kubernetes.
+        let pods = super::pods_for(Some(&db), None, &["bazarr".to_string()], None).await;
+
+        assert!(pods.is_empty());
+    }
+
     #[test]
     fn app_health_serializes() {
-        use crate::services::k8s::{PodStatus, ServiceEndpoint};
+        use crate::services::k8s::ServiceEndpoint;
         let h = AppHealth {
             app_name: "sonarr".to_string(),
             namespace: "media".to_string(),

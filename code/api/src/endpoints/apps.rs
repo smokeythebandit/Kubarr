@@ -2,7 +2,7 @@ use axum::{
     extract::{Path, Query, State},
     http::header,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -14,17 +14,15 @@ use crate::middleware::permissions::{
     AppsDelete, AppsInstall, AppsRestart, AppsView, Authenticated, Authorized,
 };
 use crate::models::audit_log::AuditAction;
-use crate::services::app_storage;
 use crate::services::gpu::{self, GpuNode, GpuSelection};
 use crate::services::install_options::{self, InstallStorage};
 use crate::services::vpn::AssignVpnRequest;
+use crate::services::{app_install, app_storage};
 use crate::services::{
-    AppConfig, AppManager, AppOperationResponse, AppStateResponse, DeploymentManager, OP_DELETE,
-    OP_INSTALL, OP_RESTART, OP_UPDATE,
+    check_retry_allowed, operation_control_permission, AppConfig, AppManager, AppOperationResponse,
+    AppStateResponse, DeploymentManager, OP_DELETE, OP_INSTALL, OP_RESTART, OP_UPDATE,
 };
 use crate::state::AppState;
-use sea_orm::TransactionTrait;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 /// Create apps routes
 pub fn apps_routes(state: AppState) -> Router {
@@ -36,6 +34,7 @@ pub fn apps_routes(state: AppState) -> Router {
             get(get_install_options),
         )
         .route("/catalog/{app_name}/icon", get(get_app_icon))
+        .route("/catalog/icons", get(list_app_icons))
         .route("/installed", get(list_installed_apps))
         .route("/gpu/nodes", get(gpu_nodes))
         .route("/install", post(install_app))
@@ -52,6 +51,7 @@ pub fn apps_routes(state: AppState) -> Router {
         .route("/category/{category}", get(get_apps_by_category))
         .route("/{app_name}/state", get(get_app_state))
         .route("/{app_name}/update", post(update_app))
+        .route("/{app_name}/auto-update", put(set_auto_update))
         .route("/{app_name}", delete(delete_app))
         .route("/{app_name}/restart", post(restart_app))
         .route("/{app_name}/health", get(check_app_health))
@@ -158,7 +158,7 @@ async fn gpu_nodes(
 async fn list_catalog(
     State(state): State<AppState>,
     _auth: Authorized<AppsView>,
-) -> Result<Json<Vec<AppConfig>>> {
+) -> Result<impl IntoResponse> {
     let catalog = state.catalog.read().await;
     let apps: Vec<AppConfig> = catalog
         .get_all_apps()
@@ -166,7 +166,8 @@ async fn list_catalog(
         .filter(|app| !app.is_hidden)
         .cloned()
         .collect();
-    Ok(Json(apps))
+    // The catalog only changes when charts sync.
+    Ok(([super::short_cache(60)], Json(apps)))
 }
 
 /// Get a specific app from the catalog
@@ -190,6 +191,45 @@ async fn get_app_from_catalog(
     Ok(Json(app))
 }
 
+/// Read every chart icon in one pass.
+///
+/// Blocking file reads belong on the blocking pool: a dashboard asks for
+/// twenty-nine icons at once, and on a CPU-limited runtime those reads
+/// otherwise occupy threads that should be serving other requests.
+async fn read_icon_bundle(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut bundle = std::collections::BTreeMap::new();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return bundle;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.contains('/') || name.contains("..") {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(entry.path().join("icon.svg")) {
+                bundle.insert(name, content);
+            }
+        }
+        bundle
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Every catalog icon in one response, so a dashboard load fetches them once.
+#[utoipa::path(
+    get,
+    path = "/api/apps/catalog/icons",
+    tag = "Apps",
+    responses((status = 200, description = "App name to SVG"))
+)]
+async fn list_app_icons(_auth: Authorized<AppsView>) -> Result<impl IntoResponse> {
+    let bundle = read_icon_bundle(&CONFIG.charts.dir).await;
+    Ok(([super::short_cache(600)], Json(bundle)))
+}
+
 /// Get the icon for an app (SVG)
 #[utoipa::path(
     get,
@@ -206,15 +246,10 @@ async fn get_app_icon(Path(app_name): Path<String>) -> Result<Response> {
 
     let icon_path = CONFIG.charts.dir.join(&app_name).join("icon.svg");
 
-    if !icon_path.exists() {
-        return Err(AppError::NotFound(format!(
-            "Icon not found for app '{}'",
-            app_name
-        )));
-    }
-
-    let content = std::fs::read(&icon_path)
-        .map_err(|e| AppError::Internal(format!("Failed to read icon: {}", e)))?;
+    let content = tokio::task::spawn_blocking(move || std::fs::read(&icon_path))
+        .await
+        .map_err(|e| AppError::Internal(format!("Icon read cancelled: {}", e)))?
+        .map_err(|_| AppError::NotFound(format!("Icon not found for app '{}'", app_name)))?;
 
     Ok((
         [
@@ -236,7 +271,7 @@ async fn get_app_icon(Path(app_name): Path<String>) -> Result<Response> {
 async fn list_installed_apps(
     State(state): State<AppState>,
     _auth: Authorized<AppsView>,
-) -> Result<Json<Vec<String>>> {
+) -> Result<impl IntoResponse> {
     let k8s = state.k8s_client.read().await;
     let catalog = state.catalog.read().await;
 
@@ -247,7 +282,7 @@ async fn list_installed_apps(
         Vec::new()
     };
 
-    Ok(Json(apps))
+    Ok(([super::short_cache(5)], Json(apps)))
 }
 
 /// Install an app
@@ -273,90 +308,23 @@ async fn install_app(
         ));
     }
     let operation = if has_choices {
-        let options = {
-            let catalog = state.catalog.read().await;
-            install_options::load(&catalog, &request.app_name)?
-        };
-        if request.chart_version.as_deref() != Some(options.chart_version.as_str()) {
-            return Err(AppError::Conflict(
-                "Chart changed; reload install options and review again".into(),
-            ));
-        }
-        let requested_storage = request.storage.unwrap_or_default();
-        install_options::validate(&options, &requested_storage)?;
-        if request.gpu.is_some() && !options.gpu_supported {
-            return Err(AppError::BadRequest(
-                "GPU is unsupported for this chart".into(),
-            ));
-        }
-        if request.vpn.as_ref().is_some_and(|v| v.is_some()) && !options.vpn_supported {
-            return Err(AppError::BadRequest(
-                "VPN is unsupported for this chart".into(),
-            ));
-        }
         let permissions =
             crate::endpoints::extractors::get_user_permissions(&db, auth.user_id()).await;
-        let can_manage_vpn = permissions.iter().any(|p| p == "vpn.manage");
-        if request.vpn.as_ref().is_some_and(|v| v.is_some()) && !can_manage_vpn {
-            return Err(AppError::Forbidden(
-                "vpn.manage required for install-time VPN".into(),
-            ));
-        }
-        let tx = db.begin().await?;
-        let active = crate::models::app_operation::Entity::find()
-            .filter(crate::models::app_operation::Column::AppName.eq(&request.app_name))
-            .filter(
-                crate::models::app_operation::Column::Status.is_in(["queued", "running", "paused"]),
-            )
-            .one(&tx)
-            .await?;
-        if active.is_some() {
-            return Err(AppError::Conflict(
-                "An app operation is already in progress".into(),
-            ));
-        }
-        let saved = app_storage::get(&tx, &request.app_name).await?;
-        let storage = app_storage::materialize(
-            &options,
-            &requested_storage,
-            saved.as_ref().map(|s| &s.storage),
-        )?;
-        let fresh_private_config = saved
-            .as_ref()
-            .is_some_and(|s| s.fresh_private_config && s.storage.config == storage.config);
-        let existing = crate::models::app_vpn_config::Entity::find_by_id(&request.app_name)
-            .one(&tx)
-            .await?;
-        if existing.is_some() && !options.vpn_supported && !matches!(request.vpn, Some(None)) {
-            return Err(AppError::BadRequest("This chart cannot install with its existing VPN assignment; remove it explicitly with vpn.manage".into()));
-        }
-        if matches!(request.vpn, Some(None)) && existing.is_some() && !can_manage_vpn {
-            return Err(AppError::Forbidden(
-                "vpn.manage required to remove an existing VPN assignment".into(),
-            ));
-        }
-        if let Some(vpn) = request.vpn {
-            if let Some(vpn) = vpn {
-                crate::services::vpn::assign_vpn_to_app(&tx, &request.app_name, vpn).await?;
-            } else {
-                crate::services::vpn::remove_vpn_from_app(&tx, &request.app_name).await?;
-            }
-        }
-        let result = manager
-            .enqueue_install_in_transaction(
-                &tx,
-                &request.app_name,
-                &options.chart_version,
-                storage.clone(),
-                fresh_private_config,
-                request.gpu,
-                auth.user_id(),
-            )
-            .await?;
-        // Queue, VPN assignment and durable desired storage are all-or-nothing.
-        app_storage::save(&tx, &request.app_name, &options.chart_version, &storage).await?;
-        tx.commit().await?;
-        result
+        app_install::install_with_choices(
+            &db,
+            &state.catalog,
+            &manager,
+            &request.app_name,
+            app_install::InstallChoices {
+                chart_version: request.chart_version,
+                storage: request.storage,
+                vpn: request.vpn,
+                gpu: request.gpu,
+            },
+            auth.user_id(),
+            &permissions,
+        )
+        .await?
     } else {
         manager
             .enqueue_gpu_operation(
@@ -482,6 +450,33 @@ async fn update_app(
     Ok(Json(operation))
 }
 
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct AutoUpdateToggle {
+    pub enabled: bool,
+}
+
+/// Turn automatic updates on or off for one app
+#[utoipa::path(
+    put,
+    path = "/api/apps/{app_name}/auto-update",
+    tag = "Apps",
+    params(("app_name" = String, Path, description = "App name")),
+    request_body = AutoUpdateToggle,
+    responses((status = 200, body = AppStateResponse))
+)]
+pub async fn set_auto_update(
+    State(state): State<AppState>,
+    Path(app_name): Path<String>,
+    _auth: Authorized<AppsInstall>,
+    Json(body): Json<AutoUpdateToggle>,
+) -> Result<Json<AppStateResponse>> {
+    let db = state.get_db().await?;
+    let manager = AppManager::new(db, state.k8s_client.clone(), state.catalog.clone());
+    Ok(Json(
+        manager.set_auto_update(&app_name, body.enabled).await?,
+    ))
+}
+
 /// List app operations
 #[utoipa::path(
     get,
@@ -527,23 +522,16 @@ async fn control(
     let db = state.get_db().await?;
     let manager = AppManager::new(db.clone(), state.k8s_client.clone(), state.catalog.clone());
     let operation = manager.get_operation(&id).await?;
-    let needed = operation_control_permission(&operation.operation)?;
     let permissions = crate::endpoints::extractors::get_user_permissions(&db, auth.user_id()).await;
-    if !permissions.iter().any(|p| p == needed) {
-        return Err(AppError::Forbidden(format!(
-            "Permission denied: {needed} required"
-        )));
-    }
-    if operation.operation == OP_DELETE
-        && state
-            .catalog
-            .read()
-            .await
-            .get_app(&operation.app_name)
-            .is_some_and(|app| app.is_system)
-        && action == "retry"
-    {
-        return Err(AppError::Forbidden("Cannot delete system app".into()));
+    if action == "retry" {
+        check_retry_allowed(&state.catalog, &operation, &permissions).await?;
+    } else {
+        let needed = operation_control_permission(&operation.operation)?;
+        if !permissions.iter().any(|p| p == needed) {
+            return Err(AppError::Forbidden(format!(
+                "Permission denied: {needed} required"
+            )));
+        }
     }
     let updated = if action == "retry" {
         manager.retry_operation(&id, auth.user_id()).await?
@@ -554,15 +542,6 @@ async fn control(
     };
     state.endpoint_cache.invalidate(&updated.app_name).await;
     Ok(Json(updated))
-}
-
-fn operation_control_permission(operation: &str) -> Result<&'static str> {
-    Ok(match operation {
-        OP_DELETE => "apps.delete",
-        OP_RESTART => "apps.restart",
-        OP_INSTALL | OP_UPDATE => "apps.install",
-        _ => return Err(AppError::BadRequest("Unsupported operation type".into())),
-    })
 }
 
 #[utoipa::path(post, path = "/api/apps/operations/{operation_id}/pause", tag = "Apps", params(("operation_id" = String, Path)), responses((status = 200, body = AppOperationResponse), (status = 409)))]
@@ -882,6 +861,32 @@ async fn log_app_access(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn icon_bundle_reads_every_chart_icon_once() {
+        let charts = tempfile::tempdir().expect("tmpdir");
+        for app in ["sonarr", "radarr"] {
+            let dir = charts.path().join(app);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join("icon.svg"), format!("<svg id=\"{app}\"/>")).expect("write");
+        }
+        std::fs::create_dir_all(charts.path().join("no-icon")).expect("mkdir");
+
+        let bundle = read_icon_bundle(charts.path()).await;
+        assert_eq!(bundle.len(), 2, "charts without an icon are skipped");
+        assert_eq!(bundle["sonarr"], "<svg id=\"sonarr\"/>");
+        assert!(!bundle.contains_key("no-icon"));
+    }
+
+    #[tokio::test]
+    async fn icon_bundle_is_empty_when_no_charts_are_synced() {
+        let empty = tempfile::tempdir().expect("tmpdir");
+        assert!(read_icon_bundle(empty.path()).await.is_empty());
+        // A missing directory must not panic a request thread.
+        assert!(read_icon_bundle(&empty.path().join("absent"))
+            .await
+            .is_empty());
+    }
+
     #[test]
     fn namespace_query_deser_with_value() {
         let q: NamespaceQuery = serde_json::from_str(r#"{"namespace":"media"}"#).expect("deser");
@@ -919,6 +924,7 @@ mod tests {
             (OP_UPDATE, "apps.install"),
             (OP_DELETE, "apps.delete"),
             (OP_RESTART, "apps.restart"),
+            (crate::services::OP_ROLLBACK, "apps.install"),
         ] {
             assert_eq!(operation_control_permission(operation).unwrap(), permission);
         }
