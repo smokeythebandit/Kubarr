@@ -147,10 +147,7 @@ function calculateKDirStatRow(children: StorageUsageNode[], nextChild: number, w
     sizeUsed += childSize
     const virtualRowHeight = sizeUsed / total
     const childWidth = (childSize / total) * widthRatio / virtualRowHeight
-    if (index > nextChild && childWidth / virtualRowHeight < minProportion) {
-      sizeUsed -= childSize
-      break
-    }
+    if (index > nextChild && childWidth / virtualRowHeight < minProportion) break
     rowHeight = virtualRowHeight
   }
 
