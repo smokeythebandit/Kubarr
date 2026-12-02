@@ -265,7 +265,7 @@ mod tests {
         let mut started = pod("sonarr-0", "sonarr");
         started.metadata.creation_timestamp =
             Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
-                jiff::Timestamp::from_second(1_700_000_000).expect("timestamp"),
+                k8s_openapi::jiff::Timestamp::from_second(1_700_000_000).expect("timestamp"),
             ));
 
         state.apply(Event::Apply(started));

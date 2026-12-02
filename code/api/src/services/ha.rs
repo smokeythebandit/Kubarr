@@ -625,7 +625,8 @@ mod tests {
     }
 
     fn node(ready: &str, ready_for_secs: i64) -> Node {
-        let since = jiff::Timestamp::from_second((now().timestamp()) - ready_for_secs).unwrap();
+        let since = k8s_openapi::jiff::Timestamp::from_second((now().timestamp()) - ready_for_secs)
+            .unwrap();
         Node {
             spec: Some(NodeSpec::default()),
             status: Some(NodeStatus {
@@ -734,7 +735,7 @@ mod tests {
     #[test]
     fn deleting_node_is_not_retained() {
         let mut leaving = ready();
-        leaving.metadata.deletion_timestamp = Some(Time(jiff::Timestamp::now()));
+        leaving.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
         assert_eq!(retained_node_count(&[ready(), leaving], &none()), 1);
     }
 
@@ -1001,7 +1002,7 @@ mod tests {
         let lost = lost_database_instances(&claims, &volumes, &pods, &nodes);
         assert!(lost.is_empty(), "{lost:?}");
         let mut leaving = live("c");
-        leaving.metadata.deletion_timestamp = Some(Time(jiff::Timestamp::now()));
+        leaving.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
         let lost =
             lost_database_instances(&claims, &volumes, &pods, &[live("a"), live("b"), leaving]);
         assert!(
