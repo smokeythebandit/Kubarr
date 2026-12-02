@@ -1,0 +1,7 @@
+name: kubarr-codeql
+# Test code intentionally uses fixed passwords/keys and logs fixtures;
+# keep those out of security results so real findings stay visible.
+paths-ignore:
+  - code/api/tests
+  - '**/tests/**'
+  - '**/*_test.rs'
