@@ -12,7 +12,7 @@ export function browserTimezone(): string {
 }
 
 export function timezoneNames(extra: string[]): string[] {
-  let names: string[] = [];
+  let names: string[];
   try {
     const supported = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
     names = supported ? supported('timeZone') : [];
