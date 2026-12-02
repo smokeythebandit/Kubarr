@@ -194,7 +194,7 @@ export default function LogsPage() {
 
   // Build LogQL query
   const buildQuery = useCallback(() => {
-    let query = ''
+    let query: string
 
     if (selectedApps.length === 0 || selectedApps.length === apps.length) {
       // All apps or none selected - query everything

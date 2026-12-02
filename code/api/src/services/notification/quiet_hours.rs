@@ -106,7 +106,7 @@ impl QuietWindow {
     pub fn end_if_inside(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let local = jiff::Timestamp::from_microsecond(now.timestamp_micros())
             .ok()?
-            .to_zoned(self.timezone.clone())
+            .to_zoned_datetime(self.timezone.clone())
             .datetime();
         let minute = i32::from(local.hour()) * 60 + i32::from(local.minute());
         if !self.contains_minute(minute) {
@@ -267,7 +267,7 @@ fn unclaimed(now: DateTime<Utc>) -> sea_orm::Condition {
 fn local_time(at: DateTime<Utc>, tz: &TimeZone) -> String {
     jiff::Timestamp::from_microsecond(at.timestamp_micros())
         .map(|ts| {
-            ts.to_zoned(tz.clone())
+            ts.to_zoned_datetime(tz.clone())
                 .strftime("%Y-%m-%d %H:%M %Z")
                 .to_string()
         })
