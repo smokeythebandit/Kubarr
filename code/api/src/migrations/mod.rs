@@ -31,7 +31,15 @@ mod m20260226_000030_audit_details_text;
 mod m20260226_000031_app_operation_stop;
 mod m20260226_000032_create_app_storage_configs;
 mod m20260226_000033_create_pod_status_cache;
-mod m20260226_000034_create_app_passwords;
+mod m20260226_000034_invite_role;
+mod m20260226_000036_auto_update;
+mod m20260226_000037_notification_verifications;
+mod m20260226_000038_notification_routes;
+mod m20260226_000039_assistant;
+mod m20260226_000040_assistant_chat;
+mod m20260226_000041_assistant_actions;
+mod m20260226_000042_notification_quiet_hours;
+mod m20260226_000043_create_app_passwords;
 
 pub struct Migrator;
 
@@ -70,7 +78,15 @@ impl MigratorTrait for Migrator {
             Box::new(m20260226_000031_app_operation_stop::Migration),
             Box::new(m20260226_000032_create_app_storage_configs::Migration),
             Box::new(m20260226_000033_create_pod_status_cache::Migration),
-            Box::new(m20260226_000034_create_app_passwords::Migration),
+            Box::new(m20260226_000034_invite_role::Migration),
+            Box::new(m20260226_000036_auto_update::Migration),
+            Box::new(m20260226_000037_notification_verifications::Migration),
+            Box::new(m20260226_000038_notification_routes::Migration),
+            Box::new(m20260226_000039_assistant::Migration),
+            Box::new(m20260226_000040_assistant_chat::Migration),
+            Box::new(m20260226_000041_assistant_actions::Migration),
+            Box::new(m20260226_000042_notification_quiet_hours::Migration),
+            Box::new(m20260226_000043_create_app_passwords::Migration),
         ]
     }
 }

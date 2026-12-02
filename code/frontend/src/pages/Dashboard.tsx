@@ -1,5 +1,6 @@
 import { AppIcon, useIconColors } from '../components/AppIcon'
 import { useMonitoring } from '../contexts/MonitoringContext'
+import { useAuth } from '../contexts/AuthContext'
 import { useQuery } from '@tanstack/react-query'
 import { useMemo, useRef } from 'react'
 import { monitoringApi } from '../api/monitoring'
@@ -7,6 +8,8 @@ import { MiniSparkline } from './MonitoringPage'
 import { Cpu, MemoryStick, Container, HardDrive, Activity, AlertCircle, CheckCircle2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { appsApi } from '../api/apps'
+import { updatesApi } from '../api/updates'
+import { useAutoUpdateStatus } from './autoUpdateStatus'
 import { CLASSES_WITH_FLOW_COUNTS, formatBandwidth, totalByteRate } from '../api/networking'
 import { useFlowClasses } from '../hooks/useFlowClasses'
 import { FlowSplitBar } from '../components/networking/FlowSplitBar'
@@ -150,10 +153,11 @@ export default function Dashboard() {
     appStates,
     appStatuses,
   } = useMonitoring()
+  const { canAccessApp, hasPermission } = useAuth()
 
   const installedApps = useMemo(() => catalog.filter((app) => installedAppNames.includes(app.name)), [catalog, installedAppNames])
-  // Only show apps that can be opened (browseable)
-  const openableApps = useMemo(() => installedApps.filter((app) => app.is_browseable), [installedApps])
+  // Only show apps the user can open: browseable and granted by one of their roles
+  const openableApps = installedApps.filter((app) => app.is_browseable && canAccessApp(app.name))
 
   // Cache the last known app count in localStorage so loading skeletons match
   const skeletonAppCount = useRef(
@@ -178,6 +182,20 @@ export default function Dashboard() {
     () => Object.values(appStates).filter((state) => state.update_available),
     [appStates]
   )
+  const majorUpdateCount = useMemo(
+    () => availableUpdates.filter((state) => state.available_update_kind === 'major').length,
+    [availableUpdates]
+  )
+  const canViewSettings = hasPermission('settings.view')
+  const { data: updateSettings } = useQuery({
+    queryKey: ['updates', 'settings'],
+    queryFn: updatesApi.getSettings,
+    enabled: canViewSettings,
+    staleTime: 60000,
+    // The line itself re-renders every minute; refetch to pick up edits.
+    refetchInterval: 5 * 60_000,
+  })
+  const autoUpdateLine = useAutoUpdateStatus(updateSettings)
   const availableUpdateApps = useMemo(
     () => availableUpdates
       .map((state) => catalog.find((app) => app.name === state.app_name))
@@ -516,6 +534,14 @@ export default function Dashboard() {
                           <CheckCircle2 className="w-5 h-5 text-emerald-500 dark:text-emerald-400" />
                           <span className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">All apps current</span>
                         </div>
+                      )}
+                      {majorUpdateCount > 0 && (
+                        <div className="text-xs font-medium text-amber-700 dark:text-amber-300">
+                          {majorUpdateCount} major update{majorUpdateCount === 1 ? '' : 's'} need{majorUpdateCount === 1 ? 's' : ''} review
+                        </div>
+                      )}
+                      {autoUpdateLine && (
+                        <div className="text-xs text-gray-500 dark:text-gray-400">{autoUpdateLine}</div>
                       )}
                     </div>
                     {availableUpdates.length > 0 && (

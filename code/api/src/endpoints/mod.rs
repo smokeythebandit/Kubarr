@@ -1,5 +1,6 @@
 pub mod app_passwords;
 pub mod apps;
+pub mod assistant;
 pub mod audit;
 pub mod auth;
 pub mod domains;
@@ -14,6 +15,7 @@ pub mod proxy;
 pub mod roles;
 pub mod settings;
 pub mod storage;
+pub mod updates;
 pub mod users;
 pub mod vpn;
 
@@ -98,6 +100,7 @@ use crate::state::AppState;
         apps::list_app_states,
         apps::get_app_state,
         apps::update_app,
+        apps::set_auto_update,
         apps::delete_app,
         apps::restart_app,
         apps::list_categories,
@@ -148,8 +151,14 @@ use crate::state::AppState;
         notifications::test_channel,
         notifications::list_events,
         notifications::update_event,
+        notifications::routing::list_routes,
+        notifications::routing::update_route,
+        notifications::quiet_hours::get_quiet_hours,
+        notifications::quiet_hours::update_quiet_hours,
         notifications::get_preferences,
         notifications::update_preference,
+        notifications::start_verification,
+        notifications::confirm_verification,
         notifications::list_logs,
         // Storage
         storage::browse_directory,
@@ -162,6 +171,24 @@ use crate::state::AppState;
         settings::list_settings,
         settings::get_setting,
         settings::update_setting,
+        // Auto-update settings
+        updates::get_update_settings,
+        updates::put_update_settings,
+        // AI assistant
+        assistant::get_status,
+        assistant::get_assistant_settings,
+        assistant::put_assistant_settings,
+        assistant::get_key,
+        assistant::put_key,
+        assistant::delete_key,
+        assistant::test_key,
+        assistant::list_conversations,
+        assistant::create_conversation,
+        assistant::get_conversation,
+        assistant::delete_conversation,
+        assistant::post_message,
+        assistant::run_action,
+        assistant::cancel_action,
         // Domains
         domains::list_domains,
         domains::get_domain,
@@ -221,6 +248,8 @@ use crate::state::AppState;
         (name = "Notifications", description = "Notification channels, events, and inbox"),
         (name = "Storage", description = "File storage management"),
         (name = "Settings", description = "System settings"),
+        (name = "Updates", description = "Automatic app update settings"),
+        (name = "Assistant", description = "AI assistant settings, API key, budget and chat"),
         (name = "Domains", description = "Domains, Dynamic DNS, and Let's Encrypt configuration"),
         (name = "OAuth", description = "OAuth provider configuration and login"),
         (name = "VPN", description = "VPN provider and app VPN configuration"),
@@ -290,6 +319,8 @@ fn api_routes(state: AppState) -> Router {
             )),
         )
         .nest("/settings", settings::settings_routes(state.clone()))
+        .nest("/updates", updates::updates_routes(state.clone()))
+        .nest("/assistant", assistant::assistant_routes(state.clone()))
         .nest("/domains", domains::domains_routes(state.clone()))
         .nest("/monitoring", monitoring::monitoring_routes(state.clone()))
         .nest("/networking", networking::networking_routes(state.clone()))

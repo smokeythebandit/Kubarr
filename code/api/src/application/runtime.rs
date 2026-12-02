@@ -130,7 +130,18 @@ async fn run_as_leader(
             }
         }
     });
-    scheduler::start_scheduler(Arc::new(conn.clone()), cancellation.clone());
+    // The worker owns notification delivery: update outcomes and the summary
+    // of messages held for quiet hours.
+    let notifications = NotificationService::new();
+    notifications.set_db(conn.clone()).await;
+    if let Err(e) = notifications.init_providers().await {
+        tracing::warn!("Failed to initialize worker notification providers: {}", e);
+    }
+    scheduler::start_scheduler(
+        Arc::new(conn.clone()),
+        notifications.clone(),
+        cancellation.clone(),
+    );
     let domain_reconciler = Arc::new(DomainReconciler::new(conn.clone(), k8s_client.clone()));
 
     // One watch feeds the pod status cache for every dashboard viewer, so the
@@ -149,11 +160,24 @@ async fn run_as_leader(
         tracing::info!("Pod status watch started");
     }
 
-    let manager = Arc::new(AppManager::new(conn, k8s_client, catalog));
+    // Update outcomes are announced from the worker that runs the operation.
+    let auto_update_db = conn.clone();
+    let auto_update_catalog = catalog.clone();
+    let manager = Arc::new(
+        AppManager::new(conn, k8s_client, catalog).with_notifications(Arc::new(notifications)),
+    );
 
     // Only aged claims are recovered: a recent claim might belong to a still
     // draining predecessor during deployment. Recovery never invokes Helm again.
     manager.recover_stale_operations().await?;
+
+    // Leader only: picks one eligible app at a time inside the owner's window.
+    tokio::spawn(crate::services::auto_update::run(
+        manager.clone(),
+        auto_update_db,
+        auto_update_catalog,
+        cancellation.clone(),
+    ));
 
     let poll_interval = env_duration("KUBARR_WORKER_POLL_INTERVAL_SECONDS", 5);
     let reconcile_interval = env_duration("KUBARR_WORKER_RECONCILE_INTERVAL_SECONDS", 30);
