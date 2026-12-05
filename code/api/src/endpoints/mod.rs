@@ -91,6 +91,7 @@ use crate::state::AppState;
         apps::list_app_states,
         apps::get_app_state,
         apps::update_app,
+        apps::update_all_apps,
         apps::set_auto_update,
         apps::delete_app,
         apps::restart_app,
