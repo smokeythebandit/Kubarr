@@ -29,8 +29,32 @@ async fn manager(db: DatabaseConnection) -> AppManager {
     )
 }
 
+/// A fresh in-memory database that survives its pooled connection being
+/// replaced. SeaORM caps SQLite pools at one connection, and sqlx discards a
+/// connection whose query future is dropped mid-flight (worker tests cancel
+/// heartbeats and operations on purpose). With plain `sqlite::memory:` the
+/// replacement connection opened an empty database, so tests failed now and
+/// then with "no such table". A named shared-cache database plus a keeper
+/// connection, leaked for the life of the test process, keeps the data alive.
+async fn test_db() -> DatabaseConnection {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let url = format!(
+        "sqlite:file:app-manager-test-{}-{}?mode=memory",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut keeper = sea_orm::ConnectOptions::new(url.clone());
+    keeper
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None);
+    let keeper = Database::connect(keeper).await.unwrap();
+    std::mem::forget(keeper);
+    Database::connect(&url).await.unwrap()
+}
+
 async fn setup() -> AppManager {
-    manager(Database::connect("sqlite::memory:").await.unwrap()).await
+    manager(test_db().await).await
 }
 
 async fn operation(manager: &AppManager, id: &str) -> app_operation::Model {
@@ -2735,4 +2759,100 @@ fn an_update_still_refuses_saved_storage_that_changed_since_queueing() {
         .unwrap_err();
         assert!(error.to_string().contains("Saved storage changed"));
     }
+}
+
+// ============================================================================
+// Update all
+// ============================================================================
+
+const SYSTEM_APP: &str = "kubarr-system-fixture";
+const OTHER_APP: &str = "another-test-app";
+
+fn fixture_app(name: &str, is_system: bool) -> crate::services::catalog::AppConfig {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "display_name": name, "description": "Fixture",
+        "icon": "", "container_image": "unused", "default_port": 8080,
+        "resource_requirements": {"cpu_request": "100m", "cpu_limit": "1",
+            "memory_request": "128Mi", "memory_limit": "256Mi"},
+        "volumes": [], "environment_variables": {}, "category": "test",
+        "is_system": is_system, "is_hidden": false, "is_browseable": true
+    }))
+    .unwrap()
+}
+
+async fn update_all_fixture() -> AppManager {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    crate::migrations::Migrator::up(&db, None).await.unwrap();
+    let apps = HashMap::from([
+        (APP.to_string(), fixture_app(APP, false)),
+        (OTHER_APP.to_string(), fixture_app(OTHER_APP, false)),
+        (SYSTEM_APP.to_string(), fixture_app(SYSTEM_APP, true)),
+    ]);
+    AppManager::new(
+        db,
+        Arc::new(RwLock::new(None)),
+        Arc::new(RwLock::new(AppCatalog::with_apps(apps))),
+    )
+}
+
+async fn installed_at(manager: &AppManager, name: &str, from: &str, to: &str, healthy: bool) {
+    let now = Utc::now();
+    app_state::ActiveModel {
+        app_name: Set(name.into()),
+        namespace: Set(name.into()),
+        desired_state: Set(DESIRED_INSTALLED.into()),
+        observed_state: Set(OBS_INSTALLED.into()),
+        healthy: Set(healthy),
+        message: Set(None),
+        installed_chart_version: Set(Some(from.into())),
+        available_chart_version: Set(Some(to.into())),
+        update_available: Set(from != to),
+        auto_update: Set(true),
+        last_operation_id: Set(None),
+        last_checked_at: Set(Some(now)),
+        updated_at: Set(now),
+    }
+    .insert(&manager.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn update_all_queues_user_apps_with_updates_and_skips_busy_ones() {
+    let manager = update_all_fixture().await;
+    installed_at(&manager, APP, "1.0.0", "1.1.0", true).await;
+    installed_at(&manager, OTHER_APP, "2.0.0", "3.0.0", false).await;
+    installed_at(&manager, SYSTEM_APP, "1.0.0", "1.1.0", true).await;
+    let busy = manager
+        .enqueue_operation(OTHER_APP, OP_RESTART, HashMap::new(), None)
+        .await
+        .unwrap();
+
+    let result = manager.update_all(Some(7)).await.unwrap();
+
+    let queued: Vec<_> = result
+        .queued
+        .iter()
+        .map(|op| op.app_name.as_str())
+        .collect();
+    assert_eq!(
+        queued,
+        vec![APP],
+        "manual: unhealthy and major are fine, system is not"
+    );
+    assert_eq!(result.queued[0].created_by, Some(7));
+    assert_eq!(result.skipped.len(), 1);
+    assert_eq!(result.skipped[0].app_name, OTHER_APP);
+
+    let mut done: app_operation::ActiveModel = operation(&manager, &busy.id).await.into();
+    done.status = Set(STATUS_SUCCEEDED.into());
+    done.update(&manager.db).await.unwrap();
+
+    let again = manager.update_all(Some(7)).await.unwrap();
+    let queued: Vec<_> = again.queued.iter().map(|op| op.app_name.as_str()).collect();
+    assert_eq!(
+        queued,
+        vec![OTHER_APP],
+        "an app already queued is not queued twice"
+    );
 }
