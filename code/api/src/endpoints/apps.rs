@@ -20,7 +20,8 @@ use crate::services::vpn::AssignVpnRequest;
 use crate::services::{app_install, app_storage};
 use crate::services::{
     check_retry_allowed, operation_control_permission, AppConfig, AppManager, AppOperationResponse,
-    AppStateResponse, DeploymentManager, OP_DELETE, OP_INSTALL, OP_RESTART, OP_UPDATE,
+    AppStateResponse, DeploymentManager, UpdateAllResult, OP_DELETE, OP_INSTALL, OP_RESTART,
+    OP_UPDATE,
 };
 use crate::state::AppState;
 
@@ -45,6 +46,7 @@ pub fn apps_routes(state: AppState) -> Router {
         .route("/operations/{operation_id}/cancel", post(cancel_operation))
         .route("/operations/{operation_id}/retry", post(retry_operation))
         .route("/states", get(list_app_states))
+        .route("/update-all", post(update_all_apps))
         .route("/sync", post(sync_charts))
         .route("/sync/status", get(sync_status))
         .route("/categories", get(list_categories))
@@ -448,6 +450,29 @@ async fn update_app(
         .await?;
     state.endpoint_cache.invalidate(&app_name).await;
     Ok(Json(operation))
+}
+
+/// Queue an update for every installed app that has one
+///
+/// Manual, so it ignores the automatic update schedule and takes major
+/// versions too. The worker runs the queued updates one after another.
+#[utoipa::path(
+    post,
+    path = "/api/apps/update-all",
+    tag = "Apps",
+    responses((status = 200, body = UpdateAllResult))
+)]
+async fn update_all_apps(
+    State(state): State<AppState>,
+    auth: Authorized<AppsInstall>,
+) -> Result<Json<UpdateAllResult>> {
+    let db = state.get_db().await?;
+    let manager = AppManager::new(db, state.k8s_client.clone(), state.catalog.clone());
+    let result = manager.update_all(Some(auth.user_id())).await?;
+    for operation in &result.queued {
+        state.endpoint_cache.invalidate(&operation.app_name).await;
+    }
+    Ok(Json(result))
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]

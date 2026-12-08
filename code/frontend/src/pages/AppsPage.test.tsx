@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   install: vi.fn(),
   getInstallOptions: vi.fn(),
   update: vi.fn(),
+  updateAll: vi.fn(),
   getGpus: vi.fn(),
   pauseOperation: vi.fn(),
   resumeOperation: vi.fn(),
@@ -49,6 +50,7 @@ vi.mock('../api/apps', () => ({
     install: (...args: unknown[]) => mocks.install(...args),
     getInstallOptions: (...args: unknown[]) => mocks.getInstallOptions(...args),
     update: (...args: unknown[]) => mocks.update(...args),
+    updateAll: (...args: unknown[]) => mocks.updateAll(...args),
     getGpus: (...args: unknown[]) => mocks.getGpus(...args),
     setAutoUpdate: (...args: unknown[]) => mocks.setAutoUpdate(...args),
     delete: vi.fn(),
@@ -712,5 +714,67 @@ describe('AppsPage automatic updates', () => {
     mocks.sonarrState = { update_available: true, available_chart_version: '1.1.0', available_update_kind: 'minor' }
     const panel = await openSonarr()
     expect(within(panel).queryByText('Major update — review before updating')).not.toBeInTheDocument()
+  })
+})
+
+describe('AppsPage update all', () => {
+  beforeEach(() => {
+    mocks.showPlex = false
+    mocks.plexInstalled = false
+    mocks.canInstall = true
+    mocks.sonarrState = {}
+    mocks.getOperations.mockResolvedValue([])
+    mocks.updateAll.mockReset()
+    mocks.refreshAppStatuses.mockReset()
+    localStorage.clear()
+  })
+
+  it('is hidden when nothing has an update', async () => {
+    renderPage()
+    await screen.findByRole('heading', { name: 'Sonarr', level: 3 })
+    expect(screen.queryByRole('button', { name: /Update all/ })).not.toBeInTheDocument()
+  })
+
+  it('queues every pending update after confirmation', async () => {
+    mocks.sonarrState = { update_available: true, available_chart_version: '1.1.0' }
+    mocks.updateAll.mockResolvedValue({ queued: [{ ...queuedRestart, id: 'update-1', operation: 'update' }], skipped: [] })
+    const confirm = vi.fn().mockReturnValue(true)
+    vi.stubGlobal('confirm', confirm)
+    renderPage()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Update all (1)' }))
+
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('sonarr'))
+    await waitFor(() => expect(mocks.updateAll).toHaveBeenCalledTimes(1))
+    expect(await screen.findByText('1 update queued')).toBeInTheDocument()
+    vi.unstubAllGlobals()
+  })
+
+  it('does nothing when the confirmation is declined', async () => {
+    mocks.sonarrState = { update_available: true, available_chart_version: '1.1.0' }
+    const confirm = vi.fn().mockReturnValue(false)
+    vi.stubGlobal('confirm', confirm)
+    renderPage()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Update all (1)' }))
+
+    expect(mocks.updateAll).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it('leaves out apps that are already busy', async () => {
+    mocks.sonarrState = { update_available: true, available_chart_version: '1.1.0' }
+    mocks.getOperations.mockResolvedValue([queuedRestart])
+    renderPage()
+    await screen.findByRole('heading', { name: 'Sonarr', level: 3 })
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Update all/ })).not.toBeInTheDocument())
+  })
+
+  it('is not offered without apps.install', async () => {
+    mocks.canInstall = false
+    mocks.sonarrState = { update_available: true, available_chart_version: '1.1.0' }
+    renderPage()
+    await screen.findByRole('heading', { name: 'Sonarr', level: 3 })
+    expect(screen.queryByRole('button', { name: /Update all/ })).not.toBeInTheDocument()
   })
 })
