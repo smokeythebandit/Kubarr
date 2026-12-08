@@ -18,7 +18,10 @@ permissions: {}
 
 jobs:
   automerge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'smokeythebandit/Kubarr'
+    # github.actor, not the PR author: when someone else pushes to a Dependabot
+    # branch (e.g. "Update branch"), the run gets Actions secrets instead of
+    # Dependabot secrets and would fail. Auto-merge set earlier stays on.
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'smokeythebandit/Kubarr'
     runs-on: ubuntu-latest
     permissions:
       contents: read
