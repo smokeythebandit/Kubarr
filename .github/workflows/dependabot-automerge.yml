@@ -1,0 +1,50 @@
+name: Dependabot auto-merge
+
+# Enables auto-merge on Dependabot PRs for patch and minor updates. The merge
+# itself waits for branch protection (the `ci-ok` gate), so nothing lands
+# unless CI passes. Major updates are left for a human.
+#
+# The kubarr-shepherd app token is used instead of GITHUB_TOKEN because a merge
+# made with GITHUB_TOKEN does not trigger the push run of CI/CD on main, which
+# is what builds and publishes the images. The app secrets live in the
+# Dependabot secret store (Dependabot-triggered runs cannot read Actions
+# secrets). No PR code is checked out or run here.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'smokeythebandit/Kubarr'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - id: token
+        if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.SHEPHERD_APP_ID }}
+          private-key: ${{ secrets.SHEPHERD_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Enable auto-merge
+        if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"
+
+      - name: Leave major updates for review
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        env:
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+        run: echo "::notice::Major update ($DEPS), auto-merge not enabled"
