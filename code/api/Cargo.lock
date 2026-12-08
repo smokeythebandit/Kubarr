@@ -2218,18 +2218,6 @@ dependencies = [
 
 [[package]]
 name = "k8s-openapi"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c6922f6afe80418dd6019818af5d0d34584c371780ff09b9752370c25b4abb"
-dependencies = [
- "base64 0.22.1",
- "jiff 0.2.46",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "k8s-openapi"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab0d13801242174b1f3966907c3f32039f2d6b36c7ce82c61225d66ed5d1eb70"
@@ -2256,7 +2244,7 @@ dependencies = [
  "http-body-util",
  "jiff 1.0.3",
  "jsonwebtoken",
- "k8s-openapi 0.28.0",
+ "k8s-openapi",
  "kube",
  "lettre",
  "libc",
@@ -2292,7 +2280,7 @@ version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f95e1a9107878bef32cfbe2e5e084584db832c9616df9981adc4673f9fb1c853"
 dependencies = [
- "k8s-openapi 0.29.0",
+ "k8s-openapi",
  "kube-client",
  "kube-core",
  "kube-derive",
@@ -2318,7 +2306,7 @@ dependencies = [
  "hyper-util",
  "jiff 0.2.46",
  "jsonpath-rust",
- "k8s-openapi 0.29.0",
+ "k8s-openapi",
  "kube-core",
  "pem",
  "percent-encoding",
@@ -2347,7 +2335,7 @@ dependencies = [
  "http",
  "jiff 0.2.46",
  "json-patch",
- "k8s-openapi 0.29.0",
+ "k8s-openapi",
  "schemars",
  "serde",
  "serde-value",
@@ -2384,7 +2372,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "hostname",
  "json-patch",
- "k8s-openapi 0.29.0",
+ "k8s-openapi",
  "kube-client",
  "parking_lot 0.13.0",
  "pin-project",
@@ -4011,9 +3999,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
