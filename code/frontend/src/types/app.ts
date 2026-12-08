@@ -105,3 +105,8 @@ export interface AppState {
   last_checked_at: string | null;
   updated_at: string;
 }
+
+export interface UpdateAllResult {
+  queued: AppOperation[];
+  skipped: { app_name: string; reason: string }[];
+}
