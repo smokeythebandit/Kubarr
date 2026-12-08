@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.4
-FROM rust:1.96-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache musl-dev pkgconf openssl-dev openssl-libs-static cmake clang
 
@@ -29,7 +29,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     cargo build --profile "${PROFILE}" --bin kubarr-api && \
     cp "target/${PROFILE_DIR}/kubarr-api" /kubarr-api
 
-FROM alpine/helm:4.3.0 AS helm-source
+FROM alpine/helm:4.3.2 AS helm-source
 
 FROM alpine:3.24
 ARG COMMIT_HASH=unknown

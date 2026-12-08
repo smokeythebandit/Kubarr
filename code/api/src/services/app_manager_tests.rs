@@ -2537,3 +2537,202 @@ async fn test_rollback_resumed_after_the_helm_step_only_checks_health() {
     };
     assert!(err.to_string().contains("release changed"));
 }
+
+// --- Operations that hang must not hold the queue -------------------------
+
+#[tokio::test]
+async fn a_hung_operation_fails_at_its_deadline_and_frees_the_queue() {
+    let manager = Arc::new(
+        setup()
+            .await
+            .with_operation_limits(Duration::from_millis(200), Duration::from_secs(60)),
+    );
+    let hung = manager
+        .enqueue_operation(APP, OP_UPDATE, HashMap::new(), None)
+        .await
+        .unwrap();
+    // Waits forever without checking stop, like a call that never returns.
+    manager
+        .process_next_operation_with_stop(
+            |_, _| std::future::pending::<Result<OperationOutput>>(),
+            RUNNING_HEARTBEAT_INTERVAL,
+        )
+        .await
+        .unwrap();
+    let failed = operation(&manager, &hung.id).await;
+    assert_eq!(failed.status, STATUS_FAILED);
+    assert!(failed.error.as_deref().unwrap().contains(DEADLINE_ERROR));
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("Operation deadline exceeded; external outcome indeterminate")
+    );
+    // The next queued operation runs.
+    let next = manager
+        .enqueue_operation(APP, OP_RESTART, HashMap::new(), None)
+        .await
+        .unwrap();
+    manager
+        .process_next_operation_with(|_| async { Ok("restarted".into()) })
+        .await
+        .unwrap();
+    assert_eq!(operation(&manager, &next.id).await.status, STATUS_SUCCEEDED);
+}
+
+#[tokio::test]
+async fn a_stop_the_operation_ignores_is_enforced_after_the_grace_period() {
+    let manager = Arc::new(
+        setup()
+            .await
+            .with_operation_limits(Duration::from_secs(60), Duration::from_millis(200)),
+    );
+    let queued = manager
+        .enqueue_operation(APP, OP_UPDATE, HashMap::new(), None)
+        .await
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let task = tokio::spawn({
+        let manager = manager.clone();
+        let started = started.clone();
+        async move {
+            manager
+                .process_next_operation_with_stop(
+                    move |_, _| async move {
+                        started.notify_one();
+                        std::future::pending::<Result<OperationOutput>>().await
+                    },
+                    RUNNING_HEARTBEAT_INTERVAL,
+                )
+                .await
+        }
+    });
+    started.notified().await;
+    manager
+        .control_operation(&queued.id, "cancel", 1)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("a stopped operation must not run past the grace period")
+        .unwrap()
+        .unwrap();
+    let stopped = operation(&manager, &queued.id).await;
+    assert_eq!(stopped.status, STATUS_CANCELLED);
+    assert!(stopped.error.unwrap().contains("indeterminate"));
+}
+
+#[tokio::test]
+async fn a_finished_operation_is_not_cut_short_by_the_limits() {
+    let manager = setup()
+        .await
+        .with_operation_limits(Duration::from_secs(5), Duration::from_secs(5));
+    let queued = manager
+        .enqueue_operation(APP, OP_RESTART, HashMap::new(), None)
+        .await
+        .unwrap();
+    manager
+        .process_next_operation_with(|_| async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok("restarted".into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        operation(&manager, &queued.id).await.status,
+        STATUS_SUCCEEDED
+    );
+}
+
+// --- A chart version that moved between queueing and running -------------
+
+fn options_at(version: &str) -> install_options::InstallOptions {
+    install_options::InstallOptions {
+        app_name: APP.into(),
+        chart_version: version.into(),
+        mounts: None,
+        workloads: Default::default(),
+        config: None,
+        private_claim: None,
+        required: Default::default(),
+        reserved: Default::default(),
+        vpn_supported: false,
+        gpu_supported: false,
+        saved_storage: None,
+        saved_chart_version: None,
+    }
+}
+
+fn saved(storage: InstallStorage) -> app_storage::SavedStorage {
+    app_storage::SavedStorage {
+        storage,
+        chart_version: "1.0.0".into(),
+        fresh_private_config: false,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+fn snapshot_at(version: &str) -> QueuedStorage {
+    QueuedStorage {
+        chart_version: Some(version.into()),
+        storage: Some(InstallStorage::default()),
+        fresh_private_config: false,
+    }
+}
+
+#[test]
+fn an_update_revalidates_storage_when_the_chart_moved_since_queueing() {
+    // Queued by a replica that already had 1.1.0 while the worker had 1.0.0,
+    // or the other way round: either way the saved storage is checked against
+    // the chart about to be deployed, and the update goes ahead.
+    for (queued, deploying) in [("1.1.0", "1.0.0"), ("1.0.0", "1.1.0")] {
+        let mut snapshot = snapshot_at(queued);
+        settle_storage_snapshot(
+            OP_UPDATE,
+            APP,
+            &mut snapshot,
+            &options_at(deploying),
+            Some(&saved(InstallStorage::default())),
+        )
+        .unwrap();
+        assert_eq!(snapshot.chart_version.as_deref(), Some(deploying));
+    }
+}
+
+#[test]
+fn an_install_still_refuses_a_chart_that_moved_since_its_options_were_reviewed() {
+    let error = settle_storage_snapshot(
+        OP_INSTALL,
+        APP,
+        &mut snapshot_at("1.0.0"),
+        &options_at("1.1.0"),
+        Some(&saved(InstallStorage::default())),
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Chart changed since storage settings were queued"));
+}
+
+#[test]
+fn an_update_still_refuses_saved_storage_that_changed_since_queueing() {
+    let changed = InstallStorage {
+        config: Some(install_options::PrivateConfig {
+            create: true,
+            existing_claim: String::new(),
+            storage_class_name: String::new(),
+            size: "1Gi".into(),
+        }),
+        ..Default::default()
+    };
+    for saved_row in [Some(saved(changed)), None] {
+        let error = settle_storage_snapshot(
+            OP_UPDATE,
+            APP,
+            &mut snapshot_at("1.0.0"),
+            &options_at("1.0.0"),
+            saved_row.as_ref(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Saved storage changed"));
+    }
+}
