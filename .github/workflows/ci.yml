@@ -33,6 +33,20 @@ jobs:
     with:
       image-tag: ci-${{ github.sha }}
 
+  # Single required status check for branch protection. Fails unless lint,
+  # fast tests and every image build succeeded, so a skipped or failed job
+  # can never satisfy protection (and Dependabot auto-merge waits on it).
+  ci-ok:
+    if: always()
+    needs: [check, fast-test, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+
   test:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || inputs.release-checks

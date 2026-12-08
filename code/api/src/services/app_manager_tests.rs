@@ -29,8 +29,32 @@ async fn manager(db: DatabaseConnection) -> AppManager {
     )
 }
 
+/// A fresh in-memory database that survives its pooled connection being
+/// replaced. SeaORM caps SQLite pools at one connection, and sqlx discards a
+/// connection whose query future is dropped mid-flight (worker tests cancel
+/// heartbeats and operations on purpose). With plain `sqlite::memory:` the
+/// replacement connection opened an empty database, so tests failed now and
+/// then with "no such table". A named shared-cache database plus a keeper
+/// connection, leaked for the life of the test process, keeps the data alive.
+async fn test_db() -> DatabaseConnection {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let url = format!(
+        "sqlite:file:app-manager-test-{}-{}?mode=memory",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut keeper = sea_orm::ConnectOptions::new(url.clone());
+    keeper
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None);
+    let keeper = Database::connect(keeper).await.unwrap();
+    std::mem::forget(keeper);
+    Database::connect(&url).await.unwrap()
+}
+
 async fn setup() -> AppManager {
-    manager(Database::connect("sqlite::memory:").await.unwrap()).await
+    manager(test_db().await).await
 }
 
 async fn operation(manager: &AppManager, id: &str) -> app_operation::Model {

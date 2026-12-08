@@ -189,10 +189,16 @@ describe('NotificationsPage', () => {
     }));
     renderPage();
     for (let page = 1; page < AUTO_PAGES + 3; page++) {
-      await screen.findByText(new RegExp(`^Showing ${Math.min(page, AUTO_PAGES) * PAGE_SIZE} of`));
+      // Each page renders up to a few hundred rows; the default 1s findBy
+      // timeout is too tight on a busy CI runner.
+      await screen.findByText(
+        new RegExp(`^Showing ${Math.min(page, AUTO_PAGES) * PAGE_SIZE} of`),
+        {},
+        { timeout: 5000 },
+      );
       scrollToBottom();
     }
-    await waitFor(() => expect(mocks.getInbox).toHaveBeenCalledTimes(AUTO_PAGES));
+    await waitFor(() => expect(mocks.getInbox).toHaveBeenCalledTimes(AUTO_PAGES), { timeout: 5000 });
     expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled();
     vi.unstubAllGlobals();
   });
