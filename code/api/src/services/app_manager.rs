@@ -445,6 +445,19 @@ impl UpdateProbe for ClusterUpdateProbe<'_, '_> {
     }
 }
 
+/// What "update all" queued, and what it left alone and why.
+#[derive(Debug, Default, Serialize, utoipa::ToSchema)]
+pub struct UpdateAllResult {
+    pub queued: Vec<AppOperationResponse>,
+    pub skipped: Vec<SkippedUpdate>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct SkippedUpdate {
+    pub app_name: String,
+    pub reason: String,
+}
+
 #[derive(Clone)]
 pub struct AppManager {
     pub(super) db: DatabaseConnection,
@@ -614,6 +627,68 @@ impl AppManager {
         log_queued(&transaction, &inserted).await?;
         transaction.commit().await?;
         Ok(inserted.into())
+    }
+
+    async fn has_active_operation(&self, app_name: &str) -> Result<bool> {
+        Ok(app_operation::Entity::find()
+            .filter(app_operation::Column::AppName.eq(app_name))
+            .filter(app_operation::Column::Status.is_in([
+                STATUS_QUEUED,
+                STATUS_RUNNING,
+                STATUS_PAUSED,
+            ]))
+            .one(&self.db)
+            .await?
+            .is_some())
+    }
+
+    /// Installed, non-system apps with a newer chart waiting, sorted by name.
+    async fn updatable_apps(&self) -> Result<Vec<String>> {
+        let states = app_state::Entity::find()
+            .filter(app_state::Column::UpdateAvailable.eq(true))
+            .filter(app_state::Column::DesiredState.eq(DESIRED_INSTALLED))
+            .order_by_asc(app_state::Column::AppName)
+            .all(&self.db)
+            .await?;
+        let catalog = self.catalog.read().await;
+        Ok(states
+            .into_iter()
+            // System apps are Kubarr itself; they update with the platform.
+            .filter(|state| {
+                catalog
+                    .get_app(&state.app_name)
+                    .is_some_and(|app| !app.is_system)
+            })
+            .map(|state| state.app_name)
+            .collect())
+    }
+
+    /// Queue an update for every installed app that has one. The worker runs
+    /// them one after another. It is manual, so it ignores the automatic
+    /// update schedule and takes major versions too. Apps already busy with
+    /// an operation are skipped rather than queued twice.
+    pub async fn update_all(&self, created_by: Option<i64>) -> Result<UpdateAllResult> {
+        let mut result = UpdateAllResult::default();
+        for app_name in self.updatable_apps().await? {
+            if self.has_active_operation(&app_name).await? {
+                result.skipped.push(SkippedUpdate {
+                    app_name,
+                    reason: "An operation is already in progress".into(),
+                });
+                continue;
+            }
+            match self
+                .enqueue_operation_unchecked(&app_name, OP_UPDATE, HashMap::new(), created_by)
+                .await
+            {
+                Ok(operation) => result.queued.push(operation),
+                Err(error) => result.skipped.push(SkippedUpdate {
+                    app_name,
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        Ok(result)
     }
 
     /// Queue an update the person confirmed in the assistant for `target`.
