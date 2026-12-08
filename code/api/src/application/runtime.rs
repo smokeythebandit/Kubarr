@@ -160,7 +160,9 @@ async fn run_as_leader(
     let auto_update_db = conn.clone();
     let auto_update_catalog = catalog.clone();
     let manager = Arc::new(
-        AppManager::new(conn, k8s_client, catalog).with_notifications(Arc::new(notifications)),
+        AppManager::new(conn, k8s_client, catalog)
+            .with_notifications(Arc::new(notifications))
+            .with_chart_sync(chart_sync.clone()),
     );
 
     // Only aged claims are recovered: a recent claim might belong to a still

@@ -23,6 +23,7 @@ use crate::services::app_storage;
 use crate::services::audit::log_on_transaction;
 use crate::services::auto_update_settings;
 use crate::services::catalog::AppCatalog;
+use crate::services::chart_sync::ChartSyncService;
 use crate::services::deployment::{DeploymentManager, DeploymentRequest};
 use crate::services::gpu::{self, GpuSelection, QUEUED_GPU_KEY};
 use crate::services::install_options::{self, InstallStorage};
@@ -102,6 +103,18 @@ const INTERRUPTED_LABEL: &str = "outcome_indeterminate_after_worker_interruption
 const STALE_RUNNING_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 const RUNNING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Added to the health timeout to bound one operation end to end: a Helm
+/// upgrade (12 min process limit), verification, a Helm rollback (12 min) and
+/// diagnostics. An operation still running after that is stuck, not slow.
+const OPERATION_DEADLINE_MARGIN: Duration = Duration::from_secs(40 * 60);
+/// How long a stopped operation may take to notice before it is abandoned.
+/// Stop is cooperative; code waiting on a lock or a hung call never checks it.
+const STOP_GRACE: Duration = Duration::from_secs(2 * 60);
+/// Bound on the worker re-syncing its chart catalog before an operation.
+const CATALOG_REFRESH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// A lock wait longer than this is logged with the lock's name.
+const SLOW_LOCK_WAIT: Duration = Duration::from_secs(5);
+const DEADLINE_ERROR: &str = "Operation exceeded its deadline; external outcome indeterminate";
 /// Why an automatic update was dropped before Helm ran.
 pub(crate) const AUTO_SKIPPED_MESSAGE: &str =
     "Skipped: available version changed since it was queued";
@@ -460,6 +473,12 @@ pub struct AppManager {
     /// Health poll interval and settle period (constants outside tests).
     update_poll: Duration,
     update_settle: Duration,
+    /// The worker's chart sync, used to catch its catalog up with the shared
+    /// chart versions before running an install or update. Absent in the API.
+    chart_sync: Option<Arc<ChartSyncService>>,
+    /// Fixed operation deadline and stop grace (tests); computed otherwise.
+    operation_deadline: Option<Duration>,
+    stop_grace: Duration,
 }
 
 impl AppManager {
@@ -477,7 +496,24 @@ impl AppManager {
             update_health_timeout: None,
             update_poll: UPDATE_HEALTH_POLL_INTERVAL,
             update_settle: UPDATE_SETTLE,
+            chart_sync: None,
+            operation_deadline: None,
+            stop_grace: STOP_GRACE,
         }
+    }
+
+    /// Re-sync the catalog through `chart_sync` when it lags the shared versions.
+    pub fn with_chart_sync(mut self, chart_sync: Arc<ChartSyncService>) -> Self {
+        self.chart_sync = Some(chart_sync);
+        self
+    }
+
+    /// Shrink the operation deadline and stop grace so tests run fast.
+    #[cfg(test)]
+    fn with_operation_limits(mut self, deadline: Duration, stop_grace: Duration) -> Self {
+        self.operation_deadline = Some(deadline);
+        self.stop_grace = stop_grace;
+        self
     }
 
     /// Shrink the health poll interval and settle period so tests run fast.
@@ -1574,7 +1610,18 @@ impl AppManager {
             operation.id.clone(),
             stop.clone(),
         ));
-        let result = execute(operation.clone(), stop.clone()).await;
+        let deadline = match self.operation_deadline {
+            Some(deadline) => deadline,
+            None => self.health_timeout().await + OPERATION_DEADLINE_MARGIN,
+        };
+        let result = self
+            .bounded(
+                &operation,
+                execute(operation.clone(), stop.clone()),
+                &stop,
+                deadline,
+            )
+            .await;
         heartbeat_stop.cancel();
         // Do not stop the watcher until finalization has resolved the stop/success race.
         let stopped = stop.is_cancelled();
@@ -1648,7 +1695,9 @@ impl AppManager {
                 }
                 Err(e) => {
                     let error = e.to_string();
-                    let message = if error.contains("external outcome indeterminate") {
+                    let message = if error.contains(DEADLINE_ERROR) {
+                        "Operation deadline exceeded; external outcome indeterminate".to_string()
+                    } else if error.contains("external outcome indeterminate") {
                         "Helm deadline exceeded; external outcome indeterminate".to_string()
                     } else {
                         format!("{} failed", operation.operation)
@@ -1698,6 +1747,57 @@ impl AppManager {
         }
 
         Ok(())
+    }
+
+    /// Run an operation under a hard deadline and a bounded stop.
+    ///
+    /// The heartbeat proves the worker is alive, not that the operation is
+    /// moving: an operation stuck on a lock or a call that never returns kept
+    /// heartbeating for 26 hours, so stale recovery never reclaimed it, its
+    /// Stop was never noticed, and every queued operation behind it waited.
+    /// Past the deadline, or `stop_grace` after a Stop, the operation is
+    /// dropped (releasing its locks) and fails as indeterminate. Helm itself
+    /// runs inside `block_in_place` with its own process limit, so neither
+    /// fires mid-command; they fire at the next await, which is where a hang
+    /// sits.
+    async fn bounded<Fut>(
+        &self,
+        operation: &app_operation::Model,
+        work: Fut,
+        stop: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<OperationOutput>
+    where
+        Fut: Future<Output = Result<OperationOutput>>,
+    {
+        let stop_grace = self.stop_grace;
+        let abandon_after_stop = async {
+            stop.cancelled().await;
+            tokio::time::sleep(stop_grace).await;
+        };
+        tokio::select! {
+            result = work => result,
+            _ = tokio::time::sleep(deadline) => {
+                tracing::error!(
+                    operation_id = %operation.id,
+                    app = %operation.app_name,
+                    deadline_secs = deadline.as_secs(),
+                    "App operation exceeded its deadline; abandoning it"
+                );
+                Err(AppError::Internal(format!(
+                    "{DEADLINE_ERROR} (limit {})",
+                    describe_duration(deadline)
+                )))
+            }
+            _ = abandon_after_stop => {
+                tracing::warn!(
+                    operation_id = %operation.id,
+                    app = %operation.app_name,
+                    "App operation did not honour Stop within the grace period; abandoning it"
+                );
+                Err(AppError::Internal(STOP_ERROR.into()))
+            }
+        }
     }
 
     /// Record success, then publish state. Returns whether this worker won the terminal write.
@@ -1877,15 +1977,21 @@ impl AppManager {
         stop: &CancellationToken,
     ) -> Result<OperationOutput> {
         check_stop(stop)?;
-        let k8s_guard = self.k8s_client.read().await;
+        if matches!(operation.operation.as_str(), OP_INSTALL | OP_UPDATE) {
+            // Before any lock: the sync takes the catalog write lock.
+            self.refresh_catalog_if_behind(&operation.app_name).await;
+        }
+        let k8s_guard =
+            timed_lock(&operation.id, "kubernetes client", self.k8s_client.read()).await;
         let client = k8s_guard
             .as_ref()
             .ok_or_else(|| AppError::Internal("Kubernetes client not available".to_string()))?;
-        let catalog = self.catalog.read().await;
+        let catalog = timed_lock(&operation.id, "catalog", self.catalog.read()).await;
         // Taken after the read guards, as reconcile_ha does: acquiring a read
         // while holding this lock could queue behind a catalog writer that is
         // itself waiting on the other holder's read.
-        let _helm = self.helm_lock.lock().await;
+        let _helm = timed_lock(&operation.id, "helm", self.helm_lock.lock()).await;
+        tracing::info!(operation_id = %operation.id, app = %operation.app_name, "App operation started");
 
         let outcome = match operation.operation.as_str() {
             OP_INSTALL | OP_UPDATE => {
@@ -1926,6 +2032,51 @@ impl AppManager {
         }
 
         outcome
+    }
+
+    /// Sync this process's chart catalog when its version of `app_name`
+    /// differs from the shared one in `app_state` (written by whichever
+    /// replica synced last). Each replica syncs hourly on its own clock, so
+    /// right after a chart is published the worker can be up to an hour
+    /// behind the API that queued the update; without this the update fails
+    /// a version check until the worker's next sync. Best effort: a failed or
+    /// slow sync is logged, and the checks that follow decide.
+    async fn refresh_catalog_if_behind(&self, app_name: &str) {
+        let Some(chart_sync) = &self.chart_sync else {
+            return;
+        };
+        let shared = match app_state::Entity::find_by_id(app_name).one(&self.db).await {
+            Ok(row) => row.and_then(|row| row.available_chart_version),
+            Err(error) => {
+                tracing::warn!(app = %app_name, %error, "Could not read the shared chart version");
+                return;
+            }
+        };
+        let Some(shared) = shared else {
+            return;
+        };
+        let local = self.catalog.read().await.chart_version(app_name);
+        if local.as_deref() == Some(shared.as_str()) {
+            return;
+        }
+        tracing::info!(
+            app = %app_name,
+            local = local.as_deref().unwrap_or("none"),
+            shared = %shared,
+            "Worker chart catalog lags the shared version; syncing before the operation"
+        );
+        match tokio::time::timeout(
+            CATALOG_REFRESH_TIMEOUT,
+            chart_sync.sync_and_refresh(&self.db),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(app = %app_name, %error, "Catalog sync before operation failed")
+            }
+            Err(_) => tracing::warn!(app = %app_name, "Catalog sync before operation timed out"),
+        }
     }
 
     /// An automatic update only deploys the version the loop vetted: the chart
@@ -2035,31 +2186,24 @@ impl AppManager {
                     .map_err(|_| AppError::BadRequest("Invalid queued install choices".into()))
             })
             .transpose()?;
-        let saved_snapshot: Option<QueuedStorage> = custom_config
+        let mut saved_snapshot: Option<QueuedStorage> = custom_config
             .remove(QUEUED_STORAGE_KEY)
             .map(|raw| {
                 serde_json::from_str(&raw)
                     .map_err(|_| AppError::BadRequest("Invalid queued storage snapshot".into()))
             })
             .transpose()?;
-        if let Some(ref snapshot) = saved_snapshot {
-            if let Some(storage) = &snapshot.storage {
+        if let Some(snapshot) = saved_snapshot.as_mut() {
+            if snapshot.storage.is_some() {
                 let options = install_options::load(catalog, &operation.app_name)?;
-                if snapshot.chart_version.as_deref() != Some(options.chart_version.as_str()) {
-                    return Err(AppError::Conflict(
-                        "Chart changed since storage settings were queued".into(),
-                    ));
-                }
-                install_options::validate(&options, storage)?;
                 let current = app_storage::get(&self.db, &operation.app_name).await?;
-                if current.as_ref().is_none_or(|row| {
-                    row.storage != *storage
-                        || row.fresh_private_config != snapshot.fresh_private_config
-                }) {
-                    return Err(AppError::Conflict(
-                        "Saved storage changed after this job was queued".into(),
-                    ));
-                }
+                settle_storage_snapshot(
+                    &operation.operation,
+                    &operation.app_name,
+                    snapshot,
+                    &options,
+                    current.as_ref(),
+                )?;
             }
         }
         if let Some(ref pinned) = install {
@@ -3120,6 +3264,25 @@ impl AppManager {
 
 /// Only refresh the liveness clock: never replace terminal status, message,
 /// attempts or the terminal timestamp with a stale snapshot of the row.
+/// Await a lock, logging which one when the wait is long. A hung operation
+/// that logged "claimed" but not "started" is stuck on the lock named here.
+async fn timed_lock<T>(operation_id: &str, name: &str, acquire: impl Future<Output = T>) -> T {
+    let started = std::time::Instant::now();
+    let mut acquire = std::pin::pin!(acquire);
+    if let Ok(guard) = tokio::time::timeout(SLOW_LOCK_WAIT, &mut acquire).await {
+        return guard;
+    }
+    tracing::warn!(operation_id, lock = name, "App operation waiting for lock");
+    let guard = acquire.await;
+    tracing::warn!(
+        operation_id,
+        lock = name,
+        waited_secs = started.elapsed().as_secs(),
+        "App operation acquired lock after a long wait"
+    );
+    guard
+}
+
 async fn heartbeat_running_operation(
     db: DatabaseConnection,
     id: String,
@@ -3154,6 +3317,51 @@ fn check_stop(stop: &CancellationToken) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Check a queued storage snapshot against the chart this worker deploys.
+///
+/// Every replica syncs its own chart catalog on its own hourly clock, so the
+/// process that queued an update and the worker that runs it can briefly hold
+/// different versions of the same chart. For an update the snapshot is only
+/// the app's saved storage, so a version difference is settled by validating
+/// that storage against the chart about to be deployed -- exactly what taking
+/// the snapshot now would do -- instead of failing the update. An install's
+/// storage was chosen by a person against one specific chart, so a different
+/// chart still sends them back to review it.
+fn settle_storage_snapshot(
+    operation: &str,
+    app_name: &str,
+    snapshot: &mut QueuedStorage,
+    options: &install_options::InstallOptions,
+    saved: Option<&app_storage::SavedStorage>,
+) -> Result<()> {
+    let Some(storage) = snapshot.storage.as_ref() else {
+        return Ok(());
+    };
+    if snapshot.chart_version.as_deref() != Some(options.chart_version.as_str()) {
+        if operation != OP_UPDATE {
+            return Err(AppError::Conflict(
+                "Chart changed since storage settings were queued".into(),
+            ));
+        }
+        tracing::info!(
+            app = %app_name,
+            queued = snapshot.chart_version.as_deref().unwrap_or("none"),
+            deploying = %options.chart_version,
+            "Chart version moved between queueing and running; revalidating saved storage"
+        );
+    }
+    install_options::validate(options, storage)?;
+    if saved.is_none_or(|row| {
+        row.storage != *storage || row.fresh_private_config != snapshot.fresh_private_config
+    }) {
+        return Err(AppError::Conflict(
+            "Saved storage changed after this job was queued".into(),
+        ));
+    }
+    snapshot.chart_version = Some(options.chart_version.clone());
+    Ok(())
 }
 
 fn parse_queued_config(config: Option<&str>) -> Result<HashMap<String, String>> {
