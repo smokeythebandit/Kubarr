@@ -263,7 +263,7 @@ pub async fn get_storage_config_from_db(
 
 pub fn persisted_from_model(model: &storage_config::Model) -> Result<PersistedStorageConfig> {
     Ok(PersistedStorageConfig {
-        mode: StorageMode::try_from(model.mode.as_str())?,
+        mode: model.mode.parse::<StorageMode>()?,
         mount_path: model.mount_path.clone(),
         uid: model.uid,
         gid: model.gid,
