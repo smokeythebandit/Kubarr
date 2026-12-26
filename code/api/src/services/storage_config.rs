@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use chrono::Utc;
 use k8s_openapi::api::core::v1::{
@@ -59,10 +60,10 @@ impl fmt::Display for StorageMode {
     }
 }
 
-impl TryFrom<&str> for StorageMode {
-    type Error = AppError;
+impl FromStr for StorageMode {
+    type Err = AppError;
 
-    fn try_from(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self> {
         match value {
             "external_nfs" => Ok(StorageMode::ExternalNfs),
             "managed_nfs" => Ok(StorageMode::ManagedNfs),
@@ -262,7 +263,7 @@ pub async fn get_storage_config_from_db(
 
 pub fn persisted_from_model(model: &storage_config::Model) -> Result<PersistedStorageConfig> {
     Ok(PersistedStorageConfig {
-        mode: StorageMode::try_from(model.mode.as_str())?,
+        mode: model.mode.parse::<StorageMode>()?,
         mount_path: model.mount_path.clone(),
         uid: model.uid,
         gid: model.gid,
